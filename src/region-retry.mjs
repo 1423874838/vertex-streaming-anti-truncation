@@ -3,7 +3,7 @@ import { retryAfterMs } from "./wire.mjs";
 
 // One cursor per connection attempt. Prompt recovery and long decode keep the last selected region.
 // The caller owns the request-wide budget, including any subsequent account attempts.
-export function createRegionSender({ locations, budget, intervalMs, signal, retryLast, canRetry, onAttempt }) {
+export function createRegionSender({ locations, budget, intervalMs, signal, retryLast, canRetry, onAttempt, cycle = false, onRetry }) {
   let index = 0;
   return async (send, pinned) => {
     for (;;) {
@@ -12,13 +12,14 @@ export function createRegionSender({ locations, budget, intervalMs, signal, retr
       onAttempt(attempt);
       const reply = await send(attempt.location);
       attempt.status = reply.status;
-      const advance = !pinned && index + 1 < locations.length;
+      const advance = !pinned && (cycle || index + 1 < locations.length);
       if (reply.status !== 429 || !budget.remaining || !canRetry() || (!advance && !retryLast)) return reply;
       // Node timers above 2^31-1 ms fire immediately. The request deadline cancels a longer wait.
       const waitMs = retryAfterMs(reply.headers.get("retry-after"), intervalMs);
       reply.body?.cancel().catch(() => {});
+      onRetry?.();
       await delay(waitMs, undefined, { signal });
-      if (advance) index++;
+      if (advance) index = (index + 1) % locations.length;
       budget.remaining--;
     }
   };

@@ -13,7 +13,7 @@ import { fetchLongDecode, longDecodeUrl } from "../../src/vertex-long-decode.mjs
 import { prepareSillyTavernRequest, restoreSillyTavernResponse, requestError } from "../../src/sillytavern.mjs";
 import { enumToken, googleErrorDetail, sseData, upstreamMessage } from "../../src/wire.mjs";
 import { waitWithSignal } from "../../src/abort.mjs";
-import { BODY_LIMIT, PLUGIN_FEATURES, PLUGIN_ID, PLUGIN_VERSION, REGION_RETRIES, tavernDefaultsToGlobal } from "./contract.js";
+import { BODY_LIMIT, PLUGIN_FEATURES, PLUGIN_ID, PLUGIN_VERSION, REGION_HISTORY_LIMIT, tavernDefaultsToGlobal } from "./contract.js";
 
 import { loadUsageEstimator } from "./google-usage-estimate.mjs";
 import { configurationProblem, DIAGNOSTIC_HEADER, googleProblem, oauthProblem, systemCodes, upstreamReadProblem } from "./diagnostic-fields.js";
@@ -194,11 +194,17 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
   return async (request, response) => {
     if (!request.user?.directories) return response.status(401).json({ error: { message: "SillyTavern login required" } });
     const client = new AbortController();
-    const deadline = AbortSignal.timeout(timeoutMs);
+    const deadline = new AbortController();
+    let deadlineTimer;
+    function resumeDeadline() {
+      clearTimeout(deadlineTimer);
+      deadlineTimer = setTimeout(() => deadline.abort(new DOMException("Vertex generation timed out", "TimeoutError")), timeoutMs).unref();
+    }
+    resumeDeadline();
     const diagnostic = startDiagnostic(request, PLUGIN_VERSION);
     const log = diagnostic.record;
     response.setHeader(DIAGNOSTIC_HEADER, log.id);
-    const signal = AbortSignal.any([client.signal, deadline]);
+    const signal = AbortSignal.any([client.signal, deadline.signal]);
     const close = () => { if (!response.writableEnded) client.abort(); };
     response.once("close", close);
     let config;
@@ -229,25 +235,40 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
         imageMode, textTool: prepared.meowCompat ? "meow" : !prepared.toolName ? "off" : request.body.vertex_transport_tool_name ? "preset" : "builtin",
         tagStop: prepared.tucaoStop, stopCount: prepared.stopCount, waitForUsage: prepared.waitForStopUsage,
         outputLimit: prepared.outputLimit, timeoutMs });
-      diagnostic.stage("authentication");
-      credential = await waitWithSignal(() => config.accessToken(), signal);
-      signal.throwIfAborted();
-      const headers = { ...config.tierHeaders, "content-type": "application/json",
-        ...(config.authMode === "express" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }) };
-      diagnostic.stage("upstream");
+      async function authenticate() {
+        diagnostic.stage("authentication");
+        credential = await waitWithSignal(() => config.accessToken(), signal);
+        signal.throwIfAborted();
+        diagnostic.stage("upstream");
+      }
+      await authenticate();
       const longDecode = prepared.outputLimit?.longDecode === true;
-      const rotating = request.body.vertex_region_rotation === true;
-      const sendRegion = createRegionSender({ locations, budget: { remaining: rotating ? REGION_RETRIES : locations.length - 1 }, intervalMs: 1000, signal,
-        retryLast: rotating, canRetry: () => !response.headersSent,
+      const retrying = config.regionFallbackEnabled;
+      let refreshCredential = false;
+      const sendRegion = createRegionSender({ locations, budget: { remaining: retrying ? Infinity : 0 }, intervalMs: 1000, signal,
+        cycle: retrying, retryLast: retrying, canRetry: () => !response.headersSent,
+        onRetry() {
+          // Backoff can span multiple request deadlines or OAuth token lifetimes.
+          clearTimeout(deadlineTimer);
+          refreshCredential = true;
+        },
         onAttempt(attempt) {
           // Repeated continuation segments share a region. Keep its latest status in the bounded header.
           if (attempts.at(-1)?.location === attempt.location && attempts.at(-1)?.status === 200) attempts.pop();
           attempts.push(attempt);
+          if (attempts.length > REGION_HISTORY_LIMIT) attempts.shift();
           attempt.startedMs = diagnostic.elapsed();
         } });
       const post = body => {
         const serialized = JSON.stringify(body);
         return sendRegion(async location => {
+          if (refreshCredential) {
+            resumeDeadline();
+            await authenticate();
+            refreshCredential = false;
+          }
+          const headers = { ...config.tierHeaders, "content-type": "application/json",
+            ...(config.authMode === "express" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }) };
           const base = location === config.location ? config.baseUrl : vertexBaseUrl(config.authMode, config.projectId, location);
           const url = buildNativeUrl(base, prepared.model, prepared.upstreamStream);
           const reply = await fetchImpl(longDecode ? longDecodeUrl(url) : url, {
@@ -287,7 +308,7 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
       await diagnostic.finish("ok", null, null, null, response);
     } catch (error) {
       if (error.bodyReadFailure && ["upstream", "restoration"].includes(log.stage)) {
-        log.upstreamBody = { ...error.bodyReadFailure, clientAborted: client.signal.aborted, deadlineAborted: deadline.aborted };
+        log.upstreamBody = { ...error.bodyReadFailure, clientAborted: client.signal.aborted, deadlineAborted: deadline.signal.aborted };
       }
       if (client.signal.aborted || response.destroyed) {
         await diagnostic.finish("disconnected", error, "downstream_disconnected", null, response);
@@ -295,9 +316,9 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
       }
       const stage = log.stage;
       writeRegionHeaders();
-      const upstreamError = deadline.aborted ? null : error.upstreamError ?? googleErrorDetail(error.upstreamBody, credential);
-      const status = deadline.aborted ? 504 : error.status ?? upstreamError?.code ?? (stage === "configuration" ? 400 : stage === "image" ? 503 : 502);
-      const code = deadline.aborted ? "vertex_timeout" : error.protocolFailure || error.status ? error.code
+      const upstreamError = deadline.signal.aborted ? null : error.upstreamError ?? googleErrorDetail(error.upstreamBody, credential);
+      const status = deadline.signal.aborted ? 504 : error.status ?? upstreamError?.code ?? (stage === "configuration" ? 400 : stage === "image" ? 503 : 502);
+      const code = deadline.signal.aborted ? "vertex_timeout" : error.protocolFailure || error.status ? error.code
         : log.upstreamBody ? "vertex_upstream_body_interrupted"
         : error.unreachable && stage === "authentication" ? "vertex_authentication_unreachable"
         : stage === "image" ? "image_render_failed" : `vertex_${stage}_failed`;
@@ -323,7 +344,10 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
         response.setHeader("content-type", "application/json; charset=utf-8");
         response.status(status).json(payload);
       }
-    } finally { response.off("close", close); }
+    } finally {
+      clearTimeout(deadlineTimer);
+      response.off("close", close);
+    }
   };
 }
 

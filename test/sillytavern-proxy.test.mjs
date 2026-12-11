@@ -69,43 +69,43 @@ test("Tavern rotates normal generation and resubmits a rate-limited request befo
   await onlyGlobal.text();
 });
 
-test("Tavern returns the final 429 after two retries even when only global is supported", async t => {
+test("Tavern keeps retrying a global-only model past two retries and gives each retry its own deadline", async t => {
   let calls = 0;
-  const post = await tavern(t, createGenerateHandler(adapters(serviceAccount()), { fetchImpl: async url => {
+  const post = await tavern(t, createGenerateHandler(adapters(serviceAccount()), { timeoutMs: 1500, fetchImpl: async (url, init) => {
     if (url.endsWith("/token")) return Response.json({ access_token: "synthetic", expires_in: 3600 });
     assert.equal(new URL(url).hostname, "aiplatform.googleapis.com");
-    return Response.json({ error: { code: 429, message: "capacity on attempt " + ++calls } }, {
-      status: 429, headers: { "retry-after": calls === 3 ? "5" : "0" },
-    });
+    if (++calls <= 4) return new Response(null, { status: 429 });
+    const name = JSON.parse(init.body).tools[0].functionDeclarations[0].name;
+    return new Response(nativeCall({ name, args: { content: "recovered" } }) + sseData({ candidates: [{ finishReason: "STOP" }] }),
+      { headers: { "content-type": "text/event-stream" } });
   } }));
   const reply = await post({ vertex_region_rotation: true, vertex_fallback_locations: [] });
-  assert.equal(reply.status, 429);
-  assert.equal(reply.headers.get("retry-after"), "5");
-  assert.equal(reply.headers.get("x-vertex-region-attempts"), "global=429,global=429,global=429");
-  assert.match((await reply.json()).error.message, /capacity on attempt 3/);
-  assert.equal(calls, 3);
+  assert.equal(reply.status, 200);
+  assert.equal(reply.headers.get("x-vertex-region-attempts"), "global=429,global=429,global=429,global=429,global=200");
+  assert.equal(contents(await reply.text()), "recovered");
+  assert.equal(calls, 5);
 });
 
-test("direct plugin retries only the selected model's regional candidates and preserves the final rejection", async t => {
+test("direct plugin cycles through supported candidates and stops on a different error", async t => {
   const calls = [], secret = serviceAccount();
   const post = await tavern(t, createGenerateHandler(adapters(secret), { fetchImpl: async (url, options) => {
     if (url === "https://oauth2.googleapis.com/token") return Response.json({ access_token: "synthetic", expires_in: 3600 });
     calls.push({ url, body: options.body });
-    return Response.json({ error: { code: 429, message: "capacity", status: "RESOURCE_EXHAUSTED" } },
-      { status: 429, headers: { "retry-after": "0" } });
+    if (calls.length <= 2) return new Response(null, { status: 429 });
+    return Response.json({ error: { code: 403, message: "permission denied" } }, { status: 403 });
   } }));
   const input = { model: "gemini-4-neon", vertexai_region: "eu", vertex_fallback_locations: ["asia-southeast1","us"] };
   const response = await post(input);
-  assert.equal(response.status, 429); assert.equal(response.headers.get("retry-after"), "0");
-  assert.match((await response.json()).error.message, /capacity/);
-  assert.equal(response.headers.get("x-vertex-region-attempts"), "eu=429,us=429");
-  assert.deepEqual(calls.map(c => c.url), ["eu","us"].map(r =>
+  assert.equal(response.status, 403);
+  assert.match((await response.json()).error.message, /permission denied/);
+  assert.equal(response.headers.get("x-vertex-region-attempts"), "eu=429,us=429,eu=403");
+  assert.deepEqual(calls.map(c => c.url), ["eu","us","eu"].map(r =>
     `https://aiplatform.${r}.rep.googleapis.com/v1/projects/example-project/locations/${r}/publishers/google/models/gemini-4-neon:streamGenerateContent?alt=sse`));
   assert.equal(calls[0].body, calls[1].body);
   for (const fallback of [["global","us","eu"], ["us","us"], ["https://untrusted.invalid"]]) {
     assert.equal((await post({ ...input, vertex_fallback_locations: fallback })).status, 400);
   }
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 });
 
 test("a buffered 429 can be cancelled before the fallback region streams its reply", async t => {

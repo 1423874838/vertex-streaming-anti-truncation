@@ -105,25 +105,28 @@ test("TT ends the failed turn, then uses native regeneration with a fresh prompt
   assert.deepEqual(menu.changes, ["us", "eu"]);
 });
 
-test("TT recognizes a rate-limit error completion with transport off and stops after two native retries", async t => {
+test("TT keeps regenerating through repeated 429s with transport off and stops on success", async t => {
   let next;
   let triggers = 0;
   let requests = 0;
+  const regions = [];
   const { eventSource, regeneration } = nativeRegeneration(t, () => {
     triggers++;
     eventSource.emit("start", "regenerate");
-    next = send(wrapped, { type: "regenerate", stream: false });
+    next = send(wrapped, { type: "regenerate", stream: false, vertexai_auth_mode: "full" });
   });
-  const wrapped = intercept(async () => {
+  const wrapped = intercept(async (_url, init) => {
     requests++;
+    regions.push(JSON.parse(init.body).vertexai_region);
+    if (requests === 6) return Response.json({ choices: [{ message: { content: "recovered" } }] });
     if (requests > 1) return new Response("busy", { status: 429, headers: { "retry-after": "2" } });
     return Response.json({ id: "tauritavern-error-123", choices: [{ message: {
       role: "assistant", content: "[API Error]\nToo many requests: Vertex capacity is busy.",
     } }] }, { headers: { "retry-after": "2" } });
-  }, "off", { direct: { ...direct, regeneration } });
+  }, "off", { direct: { ...direct, regeneration }, getRegions: () => ({ regionRotationEnabled: true }) });
   eventSource.emit("start", "normal");
-  let response = await send(wrapped, { type: "normal", stream: false });
-  for (const count of [0, 1, 2]) {
+  let response = await send(wrapped, { type: "normal", stream: false, vertexai_auth_mode: "full" });
+  for (const count of [0, 1, 2, 3, 4]) {
     assert.equal(response.status, 429);
     assert.equal(response.headers.get("retry-after"), "2");
     await response.text();
@@ -131,10 +134,15 @@ test("TT recognizes a rate-limit error completion with transport off and stops a
     t.mock.timers.tick(1999);
     assert.equal(triggers, count);
     t.mock.timers.tick(1);
-    if (count < 2) response = await next;
+    response = await next;
   }
-  assert.equal(triggers, 2);
-  assert.equal(requests, 3);
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).choices[0].message.content, "recovered");
+  eventSource.emit("end");
+  t.mock.timers.tick(2000);
+  assert.equal(triggers, 5);
+  assert.equal(requests, 6);
+  assert.deepEqual(regions, ["us", "eu", "global", "us", "eu", "global"]);
 });
 
 test("TT does not regenerate an old or already-streaming chat turn", async t => {
@@ -219,19 +227,19 @@ test("TT uses global for Carbon without a selected region before trying the conf
   assert.equal(await response.text(), "ok");
 });
 
-test("TT keeps cached content in its primary region when Vertex returns 429", async () => {
+test("TT retries cached content in its primary region when Vertex returns 429", async () => {
   const resource = "projects/example/locations/us/cachedContents/fixture";
   for (const cache of [{ cachedContent: resource }, { cached_content: resource },
     { custom_include_body: { cached_content: resource } }, { custom_include_body: JSON.stringify({ cachedContent: resource }) }]) {
     const locations = [];
     const { response, attempts } = await sendTauriRegions({ model: "gemini-4-carbon", vertexai_region: "us", ...cache }, ["eu"], payload => {
       locations.push(JSON.parse(payload).vertexai_region);
-      return new Response("busy", { status: 429 });
+      return locations.length === 1 ? new Response("busy", { status: 429 }) : new Response("recovered");
     });
-    assert.deepEqual(locations, ["us"]);
-    assert.equal(attempts, "us=429");
-    assert.equal(response.status, 429);
-    assert.equal(await response.text(), "busy");
+    assert.deepEqual(locations, ["us", "us"]);
+    assert.equal(attempts, "us=429,us=200");
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "recovered");
   }
 });
 

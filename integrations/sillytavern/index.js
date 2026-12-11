@@ -338,7 +338,7 @@ function mount() {
     const manualRegions = document.createElement("div");
     regionPanel.append(rotationLabel, manualRegions);
     const editor = createRegionEditor(manualRegions, { limit: 2, buttonClass: "menu_button",
-      help: "沿用酒馆的首选区域。插件直连遇到 HTTP 429 时按顺序换区，每个备用区域最多尝试一次。",
+      help: "从酒馆的首选区域开始。插件直连遇到 HTTP 429 时按顺序循环换区并重试。",
       onChange: () => saveSettings(editor.value) });
     editor.setValue(saved);
     const render = () => {
@@ -346,7 +346,7 @@ function mount() {
       const region = field("vertexai_region")?.value.trim() || "us-central1";
       const eligible = field("vertexai_auth_mode")?.value === "full" && (field("vertexai_service_tier")?.value || "standard") === "standard";
       rotationToggle.disabled = !eligible;
-      rotationLabel.title = eligible ? "遇到 HTTP 429 时自动重试，最多两次。" : "地区轮换适用于完整服务账号和 Standard。";
+      rotationLabel.title = eligible ? "遇到 HTTP 429 时自动循环重试。" : "地区轮换适用于完整服务账号和 Standard。";
       manualRegions.hidden = eligible && rotationToggle.checked;
       const reason = !eligible ? "跨区域重试适用于完整服务账号和 Standard。"
         : direct && select.value === "off" ? "请先启用抗截断传输。"

@@ -201,11 +201,11 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
         regionFields.vertex_fallback_locations = [...pool.slice(cursor + 1), ...pool.slice(0, cursor)];
         regionFields.vertex_region_rotation = true;
         rotationCursors.set(key, (cursor + 1) % pool.length);
-      } else if (regeneration?.number && Array.isArray(regionFields.vertex_fallback_locations) && !hasRegionBoundInput(body)) {
+      } else if (regeneration && Array.isArray(regionFields.vertex_fallback_locations) && !hasRegionBoundInput(body)) {
         const primary = regionFields.vertexai_region ?? body.vertexai_region ?? (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
         const order = [primary, ...new Set(regions.fallbackLocations.filter(location => validVertexLocation(location) &&
           location !== primary && (!supported || supported.includes(location))))];
-        regionFields.vertexai_region = order[Math.min(regeneration.number, order.length - 1)];
+        regionFields.vertexai_region = regeneration.selectRegion(order);
       }
       const effective = regionFields.vertexai_region ?? body.vertexai_region;
       const multi = isMultiRegion(effective);
@@ -310,7 +310,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     try {
       if (reason && !unicodeEnabled) response = await fetchGeneration(input, init);
       else if (direct && !reason && !regeneration && regionFields.vertex_fallback_locations) {
-        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal, rotate));
+        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal));
       } else response = await sendPayload(payload, !reason && direct ? regionFields.vertexai_region : undefined);
       if (regeneration) {
         const observed = await regeneration.inspect(response);

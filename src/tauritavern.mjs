@@ -7,7 +7,7 @@ import { createTagStop } from "./tag-stop.mjs";
 import { capGemini4Output, outputLimitHeaders } from "./gemini4.mjs";
 import { completedSillyTavernResponse, toSillyTavernStream } from "./sillytavern.mjs";
 import { createSseParser, googleErrorDetail, isObject, protocolError, retryAfterMs, sseData, transformSse, upstreamMessage } from "./wire.mjs";
-import { BODY_LIMIT, REGION_RETRIES, tavernDefaultsToGlobal } from "../integrations/sillytavern/contract.js";
+import { BODY_LIMIT, REGION_HISTORY_LIMIT, tavernDefaultsToGlobal } from "../integrations/sillytavern/contract.js";
 import { requestLocations, validVertexLocation } from "./vertex-locations.mjs";
 
 // TauriTavern replaces SillyTavern's Node server with a Rust backend, so no
@@ -129,7 +129,7 @@ async function initialTauriStatus(response) {
   }
 }
 
-// Own the retry budget for one visible chat turn, including each native retry.
+// Track the same visible chat turn across native regenerations.
 export function createTauriRegenerator({ getContext, regenerate, onError }) {
   const { eventSource, eventTypes } = getContext();
   let active, pending, launching;
@@ -143,6 +143,7 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
       next.characterId === previous.characterId && next.groupId === previous.groupId;
   };
   function clear() {
+    pending?.signal?.removeEventListener("abort", clear);
     clearTimeout(pending?.timer);
     active = pending = launching = undefined;
   }
@@ -152,7 +153,7 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
     clear();
     const chat = getChat();
     if (!chat.groupId && (type === "normal" || type === "regenerate")) {
-      active = { type, chat, remaining: retry ? retry.remaining : REGION_RETRIES };
+      active = { type, chat, regionIndex: retry?.regionIndex ?? 0, regions: retry?.regions };
     }
   });
   eventSource.on(eventTypes.CHAT_CHANGED, clear);
@@ -163,6 +164,7 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
     if (!retry || retry.timer !== undefined) return;
     retry.timer = setTimeout(() => {
       if (pending !== retry) return;
+      retry.signal?.removeEventListener("abort", clear);
       pending = undefined;
       if (retry.signal?.aborted || !isSameChat(retry.chat) || retry.chat.chat.at(-1) !== retry.lastMessage) return;
       launching = retry;
@@ -178,7 +180,10 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
     const attempt = active;
     if (!attempt || type !== attempt.type || !isSameChat(attempt.chat)) return null;
     return {
-      number: REGION_RETRIES - attempt.remaining,
+      selectRegion(locations) {
+        attempt.regions ??= locations;
+        return attempt.regions[attempt.regionIndex];
+      },
       async inspect(response) {
         const status = await initialTauriStatus(response);
         signal?.throwIfAborted();
@@ -187,9 +192,12 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
         // Native Regenerate deletes an existing non-user message at the tail.
         const lastMessage = attempt.chat.chat.at(-1);
         const replaceExisting = lastMessage && !lastMessage.is_user;
-        const willRetry = active === attempt && !pending && attempt.remaining > 0 && !replaceExisting && isSameChat(attempt.chat);
-        if (willRetry) pending = { ...attempt, signal, remaining: attempt.remaining - 1,
-          lastMessage, retryAt: Date.now() + wait };
+        const willRetry = active === attempt && !pending && !replaceExisting && isSameChat(attempt.chat);
+        if (willRetry) {
+          const regionIndex = attempt.regions ? (attempt.regionIndex + 1) % attempt.regions.length : 0;
+          pending = { ...attempt, signal, regionIndex, lastMessage, retryAt: Date.now() + wait };
+          signal?.addEventListener("abort", clear, { once: true });
+        }
         if (response.status === 429 && !willRetry) return { response, status };
         void response.body?.cancel().catch(() => {});
         const message = willRetry ? "Vertex AI 返回 HTTP 429。本轮结束后将自动重新生成。" : "Vertex AI 返回 HTTP 429。";
@@ -202,21 +210,21 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
   };
 }
 
-export async function sendTauriRegions(body, configured, send, signal, rotating = false) {
+export async function sendTauriRegions(body, configured, send, signal) {
   const fallbackLocations = [...new Set(configured.filter(validVertexLocation))].slice(0, 2);
   const location = body.vertexai_region || (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
   const included = includedBody(body.custom_include_body);
   const pinnedCache = Boolean(body.cachedContent || body.cached_content || included?.cachedContent || included?.cached_content);
   const locations = requestLocations({ location, fallbackLocations: pinnedCache ? [] : fallbackLocations, regionFallbackEnabled: true }, body.model);
   const attempts = [];
-  const retries = rotating && !pinnedCache ? REGION_RETRIES : locations.length - 1;
-  for (let attempt = 0; ; attempt++) {
-    const location = locations[Math.min(attempt, locations.length - 1)];
+  for (let index = 0; ; index = (index + 1) % locations.length) {
+    const location = locations[index];
     signal?.throwIfAborted();
     const response = await send(JSON.stringify({ ...body, vertexai_region: location }), location);
     const status = await initialTauriStatus(response);
     attempts.push(location + "=" + status);
-    if (status !== 429 || attempt === retries) return { response, attempts: attempts.join(",") };
+    if (attempts.length > REGION_HISTORY_LIMIT) attempts.shift();
+    if (status !== 429) return { response, attempts: attempts.join(",") };
     void response.body?.cancel().catch(() => {});
     const waitMs = retryAfterMs(response.headers.get("retry-after"), 1000);
     await new Promise((resolve, reject) => {
