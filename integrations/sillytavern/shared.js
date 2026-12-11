@@ -114,16 +114,17 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     } catch { return originalFetch(input, init); }
     if (!body || body.chat_completion_source !== "vertexai") return originalFetch(input, init);
     const regions = getRegions(body.model);
+    const regeneration = !body.reverse_proxy && direct?.regeneration?.(body.type, init?.signal ?? input?.signal);
     const rotation = regions.regionRotationEnabled === true && body.vertexai_auth_mode === "full" &&
       (body.vertexai_service_tier || "standard") === "standard" && !body.reverse_proxy && !hasRegionBoundInput(body);
-    if (mode === "off" && !unicodeEnabled && !imageEnabled && !rotation) return originalFetch(input, init);
+    if (mode === "off" && !unicodeEnabled && !imageEnabled && !rotation && !regeneration) return originalFetch(input, init);
     const trace = startReport?.(body, { mode, imageMode, unicodeMode, signal: init?.signal ?? input?.signal,
       choiceId: new Headers(init?.headers ?? input?.headers).get(choiceHeader) });
     try {
-      return await send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, trace });
+      return await send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, regeneration, trace });
     } catch (error) { trace?.thrown(error, "request_failed"); throw error; }
   };
-  async function send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, trace }) {
+  async function send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, regeneration, trace }) {
     const signal = init?.signal ?? input?.signal;
     signal?.throwIfAborted();
     const supports = trace?.supportsBackend ?? ensureBackend;
@@ -200,6 +201,11 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
         regionFields.vertex_fallback_locations = [...pool.slice(cursor + 1), ...pool.slice(0, cursor)];
         regionFields.vertex_region_rotation = true;
         rotationCursors.set(key, (cursor + 1) % pool.length);
+      } else if (regeneration?.number && Array.isArray(regionFields.vertex_fallback_locations) && !hasRegionBoundInput(body)) {
+        const primary = regionFields.vertexai_region ?? body.vertexai_region ?? (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
+        const order = [primary, ...new Set(regions.fallbackLocations.filter(location => validVertexLocation(location) &&
+          location !== primary && (!supported || supported.includes(location))))];
+        regionFields.vertexai_region = order[Math.min(regeneration.number, order.length - 1)];
       }
       const effective = regionFields.vertexai_region ?? body.vertexai_region;
       const multi = isMultiRegion(effective);
@@ -266,7 +272,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     // anti-truncation. Image input never falls back to plaintext.
     if (payload && !imageEnabled && new TextEncoder().encode(payload).length > BODY_LIMIT) reason = "too-large";
     if (reason && trace) Object.assign(trace.record, { route: "native", bypass: reason });
-    if (reason && !unicodeEnabled) {
+    if (reason && !unicodeEnabled && !regeneration) {
       onStatus({ bypass: reason });
       const reply = await fetchGeneration(input, init);
       return trace ? reportResponse(reply, onStatus, trace) : reply;
@@ -300,18 +306,25 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     }
     let response, attempts;
     try {
-      if (direct && !reason && regionFields.vertex_fallback_locations) {
+      if (reason && !unicodeEnabled) response = await fetchGeneration(input, init);
+      else if (direct && !reason && !regeneration && regionFields.vertex_fallback_locations) {
         ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal, rotate));
       } else response = await sendPayload(payload);
+      if (regeneration) {
+        const observed = await regeneration.inspect(response);
+        response = observed.response;
+        const location = (reason ? body : prepared.body).vertexai_region;
+        if (validVertexLocation(location)) attempts = location + "=" + observed.status;
+      }
     } catch (error) { if (!signal?.aborted) onStatus({ error: error.code || "network", message: error.message }); throw error; }
     if (direct && !reason) {
       if (trace) Object.assign(trace.record, { hostStatus: response.status, hostHeadersMs: trace.elapsed() });
       if (mode !== "off") response = await direct.restore(response, prepared, signal);
-      if (attempts) {
-        const headers = new Headers(response.headers);
-        headers.set("x-vertex-region-attempts", attempts);
-        response = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
-      }
+    }
+    if (attempts) {
+      const headers = new Headers(response.headers);
+      headers.set("x-vertex-region-attempts", attempts);
+      response = new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
     const applied = Number(response.headers.get("x-gemini-output-tokens-applied"));
     const outputLimit = !reason && applied > 0 ? { requested: Number(response.headers.get("x-gemini-output-tokens-requested")), applied,

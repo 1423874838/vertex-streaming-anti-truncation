@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
-import { prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions } from "../src/tauritavern.mjs";
+import { createTauriRegenerator, prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions } from "../src/tauritavern.mjs";
 import { createFetchInterceptor, GENERATE_PATH } from "../integrations/sillytavern/shared.js";
 import { CONTINUATION_INSTRUCTION } from "../src/anti-truncation.mjs";
 import { sseData } from "../src/wire.mjs";
@@ -45,6 +46,118 @@ const send = (wrapped, patch = {}, init = {}) => wrapped(GENERATE_PATH, { method
 
 const fallback = { getRegions: () => ({ preferred: "us", regionFallbackEnabled: true, fallbackLocations: ["us", "europe-west2", "eu", "global"] }) };
 const limited = hostText("[API Error]\nGoogle Vertex AI endpoint failed with status 429: RESOURCE_EXHAUSTED");
+
+const generationEvents = {
+  GENERATION_STARTED: "start", GENERATION_ENDED: "end", GENERATION_STOPPED: "stop", CHAT_CHANGED: "chat",
+};
+function nativeRegeneration(t, regenerate) {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const eventSource = new EventEmitter();
+  const ctx = { eventSource, eventTypes: generationEvents, chatId: "test-chat", chat: [{ is_user: true, mes: "你好" }] };
+  return { eventSource, ctx, regeneration: createTauriRegenerator({ getContext: () => ctx, regenerate }) };
+}
+
+test("TT ends the failed turn, then uses native regeneration with a fresh prompt and rotated region", async t => {
+  let next;
+  let triggers = 0;
+  const { eventSource, regeneration } = nativeRegeneration(t, () => {
+    triggers++;
+    eventSource.emit("start", "regenerate");
+    next = send(wrapped, { type: "regenerate", vertexai_auth_mode: "full", messages: [{ role: "user", content: "rebuilt by TT" }] });
+  });
+  const original = host((name, sent) => sent.type === "normal" ? new Response(limited + done)
+    : new Response(call({ name, args: { content: "new reply" } }) + finish() + done));
+  const wrapped = intercept(original, "streaming", { direct: { ...direct, regeneration },
+    getRegions: () => ({ regionRotationEnabled: true }) });
+  eventSource.emit("start", "normal");
+  const first = await send(wrapped, { type: "normal", vertexai_auth_mode: "full" });
+  assert.equal(first.status, 429);
+  assert.equal(first.headers.get("x-vertex-region-attempts"), "us=429");
+  assert.equal((await first.json()).error.code, 429);
+  t.mock.timers.tick(1000);
+  assert.equal(triggers, 0);
+  assert.equal(original.calls.length, 1);
+  eventSource.emit("end");
+  t.mock.timers.tick(1);
+  const retry = await next;
+  eventSource.emit("end");
+  t.mock.timers.tick(2000);
+  assert.equal(triggers, 1);
+  assert.equal(retry.headers.get("x-vertex-region-attempts"), "eu=200");
+  assert.equal(contents(await retry.text()), "new reply");
+  assert.deepEqual(original.calls.map(({ sent }) => [sent.type, sent.vertexai_region, sent.messages.find(message => message.role === "user").content]),
+    [["normal", "us", "你好"], ["regenerate", "eu", "rebuilt by TT"]]);
+});
+
+test("TT recognizes a rate-limit error completion with transport off and stops after two native retries", async t => {
+  let next;
+  let triggers = 0;
+  let requests = 0;
+  const { eventSource, regeneration } = nativeRegeneration(t, () => {
+    triggers++;
+    eventSource.emit("start", "regenerate");
+    next = send(wrapped, { type: "regenerate", stream: false });
+  });
+  const wrapped = intercept(async () => {
+    requests++;
+    if (requests > 1) return new Response("busy", { status: 429, headers: { "retry-after": "2" } });
+    return Response.json({ id: "tauritavern-error-123", choices: [{ message: {
+      role: "assistant", content: "[API Error]\nToo many requests: Vertex capacity is busy.",
+    } }] }, { headers: { "retry-after": "2" } });
+  }, "off", { direct: { ...direct, regeneration } });
+  eventSource.emit("start", "normal");
+  let response = await send(wrapped, { type: "normal", stream: false });
+  for (const count of [0, 1, 2]) {
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), "2");
+    await response.text();
+    eventSource.emit("end");
+    t.mock.timers.tick(1999);
+    assert.equal(triggers, count);
+    t.mock.timers.tick(1);
+    if (count < 2) response = await next;
+  }
+  assert.equal(triggers, 2);
+  assert.equal(requests, 3);
+});
+
+test("TT does not regenerate an old or already-streaming chat turn", async t => {
+  let triggers = 0;
+  const { eventSource, ctx, regeneration } = nativeRegeneration(t, () => { triggers++; });
+  for (const cancel of [
+    () => { ctx.chatId = "another-chat"; },
+    () => eventSource.emit("chat"),
+    () => eventSource.emit("stop"),
+    () => eventSource.emit("start", "normal"),
+    controller => controller.abort(),
+  ]) {
+    const controller = new AbortController();
+    eventSource.emit("start", "normal");
+    const wrapped = intercept(async () => new Response(null, { status: 429 }), "off", { direct: { ...direct, regeneration } });
+    const response = await send(wrapped, { type: "normal" }, { signal: controller.signal });
+    await response.text();
+    eventSource.emit("end");
+    cancel(controller);
+    t.mock.timers.tick(1000);
+  }
+  eventSource.emit("start", "normal");
+  const modelText = google({ content: { role: "model", parts: [{ text: "already showing" }] } });
+  const wrapped = intercept(async () => new Response(modelText + limited + done), "off", { direct: { ...direct, regeneration } });
+  const response = await send(wrapped, { type: "normal" });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /already showing/);
+  eventSource.emit("end");
+  t.mock.timers.tick(1000);
+  assert.equal(triggers, 0);
+  ctx.chat.push({ is_user: false, mes: "existing reply" });
+  eventSource.emit("start", "normal");
+  const withoutReplacement = intercept(async () => new Response(null, { status: 429 }), "off", { direct: { ...direct, regeneration } });
+  const failure = await send(withoutReplacement, { type: "normal" });
+  assert.equal(failure.status, 429);
+  eventSource.emit("end");
+  t.mock.timers.tick(1000);
+  assert.equal(triggers, 0);
+});
 
 test("TT rotates the first region for normal requests and retries an initial SSE 429", async () => {
   const calls = [];

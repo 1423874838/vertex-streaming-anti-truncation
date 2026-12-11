@@ -67,6 +67,7 @@ function tauriErrorText(parsed) {
 
 function tauriErrorStatus(text) {
   const diagnostic = text.slice(text.indexOf("]") + 1).trimStart();
+  if (/^(?:too many requests|rate limit exceeded)\s*:/i.test(diagnostic)) return 429;
   const match = /^(?:HTTP\s+|(?:Google )?Vertex AI endpoint failed with status\s+)([45]\d{2})\b/i.exec(diagnostic);
   return match ? Number(match[1]) : undefined;
 }
@@ -81,10 +82,24 @@ function tauriErrorFrame(parsed, structuredReply) {
   throw Object.assign(protocolError("upstream_stream_error"), { status, upstreamBody: { error: { code: status, message: text } } });
 }
 
-// TT represents an upstream rejection as HTTP 200 followed by a localized SSE
-// frame. Commit to the region as soon as any other data event arrives.
+function tauriCompletionStatus(value) {
+  if (value?.error?.code === 429 || value?.error?.status === "RESOURCE_EXHAUSTED") return 429;
+  const message = value?.choices?.[0]?.message?.content;
+  if (typeof value?.id === "string" && value.id.startsWith("tauritavern-error-") && typeof message === "string") {
+    return tauriErrorStatus(message);
+  }
+  const messageText = tauriErrorText(value);
+  if (messageText) return tauriErrorStatus(messageText);
+}
+
+// TT can return an upstream rejection inside a successful HTTP response.
+// Commit to a streaming reply when the first model event arrives.
 async function initialTauriStatus(response) {
-  if (response.status !== 200 || !response.body || response.headers.get("content-type")?.includes("application/json")) return response.status;
+  if (response.status !== 200 || !response.body) return response.status;
+  if (response.headers.get("content-type")?.includes("application/json")) {
+    const value = await response.clone().json().catch(() => null);
+    return tauriCompletionStatus(value) ?? response.status;
+  }
   const reader = response.clone().body.getReader();
   let status;
   const parser = createSseParser(({ data }) => {
@@ -92,8 +107,7 @@ async function initialTauriStatus(response) {
     status = response.status;
     let parsed;
     try { parsed = JSON.parse(data); } catch { return false; }
-    const text = tauriErrorText(parsed);
-    if (text) status = tauriErrorStatus(text) ?? status;
+    status = tauriCompletionStatus(parsed) ?? status;
     return false;
   });
   try {
@@ -106,6 +120,79 @@ async function initialTauriStatus(response) {
   } finally {
     void reader.cancel().catch(() => {});
   }
+}
+
+// Own the retry budget for one visible chat turn, including each native retry.
+export function createTauriRegenerator({ getContext, regenerate, onError }) {
+  const { eventSource, eventTypes } = getContext();
+  let active, pending, launching;
+  const getChat = () => {
+    const { chat, chatId, characterId, groupId } = getContext();
+    return { chat, chatId, characterId, groupId };
+  };
+  const isSameChat = previous => {
+    const next = getChat();
+    return next.chat === previous.chat && next.chatId === previous.chatId &&
+      next.characterId === previous.characterId && next.groupId === previous.groupId;
+  };
+  function clear() {
+    clearTimeout(pending?.timer);
+    active = pending = launching = undefined;
+  }
+  eventSource.on(eventTypes.GENERATION_STARTED, (type, _options, dryRun) => {
+    if (dryRun || type === "quiet") return;
+    const retry = type === "regenerate" && launching && isSameChat(launching.chat) ? launching : null;
+    clear();
+    const chat = getChat();
+    if (!chat.groupId && (type === "normal" || type === "regenerate")) {
+      active = { type, chat, remaining: retry ? retry.remaining : REGION_RETRIES };
+    }
+  });
+  eventSource.on(eventTypes.CHAT_CHANGED, clear);
+  eventSource.on(eventTypes.GENERATION_STOPPED, clear);
+  eventSource.on(eventTypes.GENERATION_ENDED, () => {
+    active = undefined;
+    const retry = pending;
+    if (!retry || retry.timer !== undefined) return;
+    retry.timer = setTimeout(() => {
+      if (pending !== retry) return;
+      pending = undefined;
+      if (retry.signal?.aborted || !isSameChat(retry.chat) || retry.chat.chat.at(-1) !== retry.lastMessage) return;
+      launching = retry;
+      try {
+        if (regenerate() === false) launching = undefined;
+      } catch (error) {
+        launching = undefined;
+        onError?.(error);
+      }
+    }, Math.max(0, retry.retryAt - Date.now()));
+  });
+  return (type, signal) => {
+    const attempt = active;
+    if (!attempt || type !== attempt.type || !isSameChat(attempt.chat)) return null;
+    return {
+      number: REGION_RETRIES - attempt.remaining,
+      async inspect(response) {
+        const status = await initialTauriStatus(response);
+        signal?.throwIfAborted();
+        if (status !== 429) return { response, status };
+        const wait = retryAfterMs(response.headers.get("retry-after"), 1000);
+        // Native Regenerate deletes an existing non-user message at the tail.
+        const lastMessage = attempt.chat.chat.at(-1);
+        const replaceExisting = lastMessage && !lastMessage.is_user;
+        const willRetry = active === attempt && !pending && attempt.remaining > 0 && !replaceExisting && isSameChat(attempt.chat);
+        if (willRetry) pending = { ...attempt, signal, remaining: attempt.remaining - 1,
+          lastMessage, retryAt: Date.now() + wait };
+        if (response.status === 429 && !willRetry) return { response, status };
+        void response.body?.cancel().catch(() => {});
+        const message = willRetry ? "Vertex AI 返回 HTTP 429。本轮结束后将自动重新生成。" : "Vertex AI 返回 HTTP 429。";
+        const headers = new Headers({ "content-type": "application/json" });
+        const retryAfter = response.headers.get("retry-after");
+        if (retryAfter) headers.set("retry-after", retryAfter);
+        return { response: new Response(JSON.stringify({ error: { code: 429, message } }), { status, headers }), status };
+      },
+    };
+  };
 }
 
 export async function sendTauriRegions(body, configured, send, signal, rotating = false) {

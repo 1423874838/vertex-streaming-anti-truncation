@@ -16,8 +16,19 @@ import { REGION_ROTATION } from "./contract.js";
 // TauriTavern has no Node server to host the plugin, so the extension shapes the
 // request and restores the reply itself. Rendering text as images needs the server.
 const tauri = window.__TAURITAVERN__ ? await import("../../src/tauritavern.mjs") : null;
-const direct = tauri && { prepare: tauri.prepareTauriTavernRequest, restore: tauri.restoreTauriTavernResponse, sendRegions: tauri.sendTauriRegions };
 const context = SillyTavern.getContext();
+const direct = tauri && {
+  prepare: tauri.prepareTauriTavernRequest, restore: tauri.restoreTauriTavernResponse, sendRegions: tauri.sendTauriRegions,
+  regeneration: tauri.createTauriRegenerator({
+    getContext: () => SillyTavern.getContext(),
+    regenerate() {
+      const button = document.getElementById("option_regenerate");
+      if (!button || document.body.dataset.generating === "true") return false;
+      button.click();
+    },
+    onError: error => console.warn("Vertex 429 regeneration failed", error),
+  }),
+};
 const chatFloorBridge = globalThis[Symbol.for("vertex.chatFloorInput.v1")];
 let floorReceipt;
 function renderEncodingHistory() {
