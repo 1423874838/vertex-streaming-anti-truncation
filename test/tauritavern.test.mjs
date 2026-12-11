@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
-import { createTauriRegenerator, prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions } from "../src/tauritavern.mjs";
+import { createTauriRegenerator, prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions, setTauriRegion } from "../src/tauritavern.mjs";
 import { createFetchInterceptor, GENERATE_PATH } from "../integrations/sillytavern/shared.js";
 import { CONTINUATION_INSTRUCTION } from "../src/anti-truncation.mjs";
 import { sseData } from "../src/wire.mjs";
@@ -57,17 +57,32 @@ function nativeRegeneration(t, regenerate) {
   return { eventSource, ctx, regeneration: createTauriRegenerator({ getContext: () => ctx, regenerate }) };
 }
 
+function vertexRegionMenu() {
+  const input = Object.assign(new EventTarget(), { value: "us-central1" });
+  const changes = [];
+  input.addEventListener("input", event => {
+    assert.equal(event.bubbles, true);
+    changes.push(input.value);
+  });
+  return { input, changes, setRegion: region => setTauriRegion(region, input) };
+}
+
 test("TT ends the failed turn, then uses native regeneration with a fresh prompt and rotated region", async t => {
   let next;
   let triggers = 0;
+  const menu = vertexRegionMenu();
   const { eventSource, regeneration } = nativeRegeneration(t, () => {
     triggers++;
     eventSource.emit("start", "regenerate");
     next = send(wrapped, { type: "regenerate", vertexai_auth_mode: "full", messages: [{ role: "user", content: "rebuilt by TT" }] });
   });
-  const original = host((name, sent) => sent.type === "normal" ? new Response(limited + done)
-    : new Response(call({ name, args: { content: "new reply" } }) + finish() + done));
-  const wrapped = intercept(original, "streaming", { direct: { ...direct, regeneration },
+  const original = host((name, sent) => {
+    assert.equal(menu.input.value, sent.vertexai_region);
+    assert.equal(menu.changes.at(-1), sent.vertexai_region);
+    return sent.type === "normal" ? new Response(limited + done)
+      : new Response(call({ name, args: { content: "new reply" } }) + finish() + done);
+  });
+  const wrapped = intercept(original, "streaming", { direct: { ...direct, regeneration, setRegion: menu.setRegion },
     getRegions: () => ({ regionRotationEnabled: true }) });
   eventSource.emit("start", "normal");
   const first = await send(wrapped, { type: "normal", vertexai_auth_mode: "full" });
@@ -87,6 +102,7 @@ test("TT ends the failed turn, then uses native regeneration with a fresh prompt
   assert.equal(contents(await retry.text()), "new reply");
   assert.deepEqual(original.calls.map(({ sent }) => [sent.type, sent.vertexai_region, sent.messages.find(message => message.role === "user").content]),
     [["normal", "us", "你好"], ["regenerate", "eu", "rebuilt by TT"]]);
+  assert.deepEqual(menu.changes, ["us", "eu"]);
 });
 
 test("TT recognizes a rate-limit error completion with transport off and stops after two native retries", async t => {
@@ -161,19 +177,25 @@ test("TT does not regenerate an old or already-streaming chat turn", async t => 
 
 test("TT rotates the first region for normal requests and retries an initial SSE 429", async () => {
   const calls = [];
+  const menu = vertexRegionMenu();
+  const visibleRegions = [];
   const original = async (_input, init) => {
     const sent = JSON.parse(init.body);
     calls.push(sent);
+    visibleRegions.push(menu.input.value);
     return calls.length === 1 ? new Response(limited + done)
       : new Response(google({ content: { parts: [{ text: "normal reply" }] }, finishReason: "STOP" }) + done);
   };
-  const wrapped = intercept(original, "off", { getRegions: () => ({ regionRotationEnabled: true }) });
+  const wrapped = intercept(original, "off", { getRegions: () => ({ regionRotationEnabled: true }),
+    direct: { ...direct, setRegion: menu.setRegion } });
   for (const attempt of ["us=429,eu=200", "eu=200", "global=200", "us=200"]) {
     const reply = await send(wrapped, { vertexai_auth_mode: "full" });
     assert.equal(reply.headers.get("x-vertex-region-attempts"), attempt);
     assert.equal(contents(await reply.text()), "normal reply");
   }
   assert.deepEqual(calls.map(sent => sent.vertexai_region), ["us", "eu", "eu", "global", "us"]);
+  assert.deepEqual(visibleRegions, ["us", "eu", "eu", "global", "us"]);
+  assert.deepEqual(menu.changes, ["us", "eu", "global", "us"]);
   assert.deepEqual(calls[1], { ...calls[0], vertexai_region: "eu" });
   assert.equal(calls[0].custom_include_body, "");
   const cached = await send(wrapped, { vertexai_auth_mode: "full", vertexai_region: "global", custom_include_body: JSON.stringify({
@@ -181,6 +203,7 @@ test("TT rotates the first region for normal requests and retries an initial SSE
   }) });
   assert.equal(cached.headers.get("x-vertex-region-attempts"), null);
   assert.equal(calls.at(-1).vertexai_region, "global");
+  assert.equal(menu.input.value, "us");
   await cached.text();
 });
 

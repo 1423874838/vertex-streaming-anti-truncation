@@ -19,6 +19,7 @@ const tauri = window.__TAURITAVERN__ ? await import("../../src/tauritavern.mjs")
 const context = SillyTavern.getContext();
 const direct = tauri && {
   prepare: tauri.prepareTauriTavernRequest, restore: tauri.restoreTauriTavernResponse, sendRegions: tauri.sendTauriRegions,
+  setRegion: tauri.setTauriRegion,
   regeneration: tauri.createTauriRegenerator({
     getContext: () => SillyTavern.getContext(),
     regenerate() {

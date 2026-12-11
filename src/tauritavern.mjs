@@ -17,6 +17,13 @@ import { requestLocations, validVertexLocation } from "./vertex-locations.mjs";
 // the native tool fields. Its streaming route forwards Google's events
 // unchanged, finish codes included, so both transport modes read that route.
 
+export function setTauriRegion(location, input = globalThis.document?.getElementById("vertexai_region")) {
+  if (!input || input.value === location) return;
+  input.value = location;
+  // The host's input listener updates and saves its Vertex connection setting.
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
 // TauriTavern sends the user's own Additional Parameters as YAML/JSON text. Only
 // an empty value or a JSON object can be merged here without a YAML parser.
 function includedBody(value) {
@@ -206,7 +213,7 @@ export async function sendTauriRegions(body, configured, send, signal, rotating 
   for (let attempt = 0; ; attempt++) {
     const location = locations[Math.min(attempt, locations.length - 1)];
     signal?.throwIfAborted();
-    const response = await send(JSON.stringify({ ...body, vertexai_region: location }));
+    const response = await send(JSON.stringify({ ...body, vertexai_region: location }), location);
     const status = await initialTauriStatus(response);
     attempts.push(location + "=" + status);
     if (status !== 429 || attempt === retries) return { response, attempts: attempts.join(",") };

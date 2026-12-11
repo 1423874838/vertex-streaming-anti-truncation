@@ -292,7 +292,9 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
       headers.set(CLIENT_HEADER, clientHeader(trace.record));
       init = { ...init, headers };
     }
-    async function sendPayload(payload) {
+    async function sendPayload(payload, region) {
+      signal?.throwIfAborted();
+      if (region) direct?.setRegion?.(region);
       if (input instanceof Request) {
         const source = new Request(input.clone(), init);
         const redirected = new Request(target, {
@@ -309,7 +311,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
       if (reason && !unicodeEnabled) response = await fetchGeneration(input, init);
       else if (direct && !reason && !regeneration && regionFields.vertex_fallback_locations) {
         ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal, rotate));
-      } else response = await sendPayload(payload);
+      } else response = await sendPayload(payload, !reason && direct ? regionFields.vertexai_region : undefined);
       if (regeneration) {
         const observed = await regeneration.inspect(response);
         response = observed.response;
