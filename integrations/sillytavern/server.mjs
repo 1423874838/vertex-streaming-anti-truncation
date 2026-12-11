@@ -13,7 +13,7 @@ import { fetchLongDecode, longDecodeUrl } from "../../src/vertex-long-decode.mjs
 import { prepareSillyTavernRequest, restoreSillyTavernResponse, requestError } from "../../src/sillytavern.mjs";
 import { enumToken, googleErrorDetail, sseData, upstreamMessage } from "../../src/wire.mjs";
 import { waitWithSignal } from "../../src/abort.mjs";
-import { BODY_LIMIT, PLUGIN_FEATURES, PLUGIN_ID, PLUGIN_VERSION, tavernDefaultsToGlobal } from "./contract.js";
+import { BODY_LIMIT, PLUGIN_FEATURES, PLUGIN_ID, PLUGIN_VERSION, REGION_RETRIES, tavernDefaultsToGlobal } from "./contract.js";
 
 import { loadUsageEstimator } from "./google-usage-estimate.mjs";
 import { configurationProblem, DIAGNOSTIC_HEADER, googleProblem, oauthProblem, systemCodes, upstreamReadProblem } from "./diagnostic-fields.js";
@@ -236,11 +236,12 @@ export function createGenerateHandler(adapters, { fetchImpl = webFetch(), timeou
         ...(config.authMode === "express" ? { "x-goog-api-key": credential } : { authorization: `Bearer ${credential}` }) };
       diagnostic.stage("upstream");
       const longDecode = prepared.outputLimit?.longDecode === true;
-      const sendRegion = createRegionSender({ locations, budget: { remaining: locations.length - 1 }, intervalMs: 1000, signal,
-        retryLast: false, canRetry: () => !response.headersSent,
+      const rotating = request.body.vertex_region_rotation === true;
+      const sendRegion = createRegionSender({ locations, budget: { remaining: rotating ? REGION_RETRIES : locations.length - 1 }, intervalMs: 1000, signal,
+        retryLast: rotating, canRetry: () => !response.headersSent,
         onAttempt(attempt) {
           // Repeated continuation segments share a region. Keep its latest status in the bounded header.
-          if (attempts.at(-1)?.location === attempt.location) attempts.pop();
+          if (attempts.at(-1)?.location === attempt.location && attempts.at(-1)?.status === 200) attempts.pop();
           attempts.push(attempt);
           attempt.startedMs = diagnostic.elapsed();
         } });

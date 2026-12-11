@@ -7,7 +7,7 @@ import { createTagStop } from "./tag-stop.mjs";
 import { capGemini4Output, outputLimitHeaders } from "./gemini4.mjs";
 import { completedSillyTavernResponse, toSillyTavernStream } from "./sillytavern.mjs";
 import { createSseParser, googleErrorDetail, isObject, protocolError, retryAfterMs, sseData, transformSse, upstreamMessage } from "./wire.mjs";
-import { BODY_LIMIT, tavernDefaultsToGlobal } from "../integrations/sillytavern/contract.js";
+import { BODY_LIMIT, REGION_RETRIES, tavernDefaultsToGlobal } from "../integrations/sillytavern/contract.js";
 import { requestLocations, validVertexLocation } from "./vertex-locations.mjs";
 
 // TauriTavern replaces SillyTavern's Node server with a Rust backend, so no
@@ -108,19 +108,21 @@ async function initialTauriStatus(response) {
   }
 }
 
-export async function sendTauriRegions(body, configured, send, signal) {
+export async function sendTauriRegions(body, configured, send, signal, rotating = false) {
   const fallbackLocations = [...new Set(configured.filter(validVertexLocation))].slice(0, 2);
   const location = body.vertexai_region || (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
   const included = includedBody(body.custom_include_body);
   const pinnedCache = Boolean(body.cachedContent || body.cached_content || included?.cachedContent || included?.cached_content);
   const locations = requestLocations({ location, fallbackLocations: pinnedCache ? [] : fallbackLocations, regionFallbackEnabled: true }, body.model);
   const attempts = [];
-  for (const location of locations) {
+  const retries = rotating && !pinnedCache ? REGION_RETRIES : locations.length - 1;
+  for (let attempt = 0; ; attempt++) {
+    const location = locations[Math.min(attempt, locations.length - 1)];
     signal?.throwIfAborted();
     const response = await send(JSON.stringify({ ...body, vertexai_region: location }));
     const status = await initialTauriStatus(response);
     attempts.push(location + "=" + status);
-    if (status !== 429 || location === locations.at(-1)) return { response, attempts: attempts.join(",") };
+    if (status !== 429 || attempt === retries) return { response, attempts: attempts.join(",") };
     void response.body?.cancel().catch(() => {});
     const waitMs = retryAfterMs(response.headers.get("retry-after"), 1000);
     await new Promise((resolve, reject) => {

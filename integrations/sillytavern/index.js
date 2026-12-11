@@ -11,6 +11,7 @@ import { supportedVertexLocations } from "../../src/vertex-locations.mjs";
 import { createDiagnostics } from "./diagnostics-ui.js";
 import { observeDelivery } from "./diagnostic-stream.js";
 import { backendFinding, probeBackend } from "./backend-status.js";
+import { REGION_ROTATION } from "./contract.js";
 
 // TauriTavern has no Node server to host the plugin, so the extension shapes the
 // request and restores the reply itself. Rendering text as images needs the server.
@@ -316,19 +317,31 @@ function mount() {
   if (!payGoInstalled) {
     const field = id => document.getElementById(id);
     addRegionSuggestions(field("vertexai_region_suggestions"));
-    const editor = createRegionEditor(regionPanel, { limit: 2, buttonClass: "menu_button",
+    const rotationLabel = document.createElement("label");
+    rotationLabel.className = "checkbox_label";
+    const rotationToggle = document.createElement("input");
+    rotationToggle.type = "checkbox";
+    rotationToggle.checked = saved.regionRotationEnabled !== false;
+    rotationLabel.append(rotationToggle, " 每次生成轮换 Vertex AI 地区（" + REGION_ROTATION.join(" → ") + "）");
+    const manualRegions = document.createElement("div");
+    regionPanel.append(rotationLabel, manualRegions);
+    const editor = createRegionEditor(manualRegions, { limit: 2, buttonClass: "menu_button",
       help: "沿用酒馆的首选区域。插件直连遇到 HTTP 429 时按顺序换区，每个备用区域最多尝试一次。",
       onChange: () => saveSettings(editor.value) });
     editor.setValue(saved);
     const render = () => {
       const model = field("model_vertexai_select")?.value ?? "";
       const region = field("vertexai_region")?.value.trim() || "us-central1";
-      const reason = field("vertexai_auth_mode")?.value !== "full" || (field("vertexai_service_tier")?.value || "standard") !== "standard"
-        ? "跨区域重试适用于完整服务账号和 Standard。"
+      const eligible = field("vertexai_auth_mode")?.value === "full" && (field("vertexai_service_tier")?.value || "standard") === "standard";
+      rotationToggle.disabled = !eligible;
+      rotationLabel.title = eligible ? "遇到 HTTP 429 时自动重试，最多两次。" : "地区轮换适用于完整服务账号和 Standard。";
+      manualRegions.hidden = eligible && rotationToggle.checked;
+      const reason = !eligible ? "跨区域重试适用于完整服务账号和 Standard。"
         : direct && select.value === "off" ? "请先启用抗截断传输。"
         : select.value === "off" && !["all", "current-turn"].includes(settings().imageInput) ? "启用抗截断传输或图片输入后，由插件直连 Vertex。" : "";
       editor.setContext(region, supportedVertexLocations(model), reason);
     };
+    rotationToggle.addEventListener("change", () => saveSettings({ regionRotationEnabled: rotationToggle.checked }));
     for (const id of ["vertexai_region", "vertexai_auth_mode", "vertexai_service_tier", "model_vertexai_select"]) {
       field(id)?.addEventListener("input", render); field(id)?.addEventListener("change", render);
     }
@@ -405,7 +418,8 @@ function installTransport(compat) {
       payGoInstalled,
       getRequestHeaders: () => SillyTavern.getContext().getRequestHeaders(),
       getImageInput: () => direct ? "off" : settings().imageInput || "off",
-      getRegions: model => ({ regionFallbackEnabled: settings().regionFallbackEnabled === true, fallbackLocations: settings().fallbackLocations ?? [],
+      getRegions: model => ({ regionRotationEnabled: settings().regionRotationEnabled !== false,
+        regionFallbackEnabled: settings().regionFallbackEnabled === true, fallbackLocations: settings().fallbackLocations ?? [],
         preferred: document.getElementById("model_vertexai_select")?.value === model ? document.getElementById("vertexai_region")?.value.trim() : undefined }),
       getUnicodeInput: () => settings().unicodeInput,
       getMeowCompat: () => compat,

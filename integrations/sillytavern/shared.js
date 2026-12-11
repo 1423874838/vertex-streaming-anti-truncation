@@ -4,11 +4,11 @@ import { choiceHeader, prepareOptimizedInput } from "./optimized-input.js";
 import { SOLIUMBRA_TOOL, soliumbraSchema, useBuiltinForMeow } from "../../src/transport-tool-name.mjs";
 import { normalizeStopUsageWait, validateTagStopRule } from "../../src/tag-stop-rule.mjs";
 import { createSseParser } from "../../src/wire.mjs";
-import { isMultiRegion, validVertexLocation } from "../../src/vertex-locations.mjs";
+import { isMultiRegion, supportedVertexLocations, validVertexLocation } from "../../src/vertex-locations.mjs";
 import { CLIENT_HEADER, clientHeader, DIAGNOSTIC_HEADER } from "./diagnostic-fields.js";
 import { observeDelivery } from "./diagnostic-stream.js";
 import { BODY_LIMIT, bypassReason, EXEMPT_TAG_FEATURE, GENERATE_PATH, MEOW_FEATURE, NATURAL_STOP_USAGE_FEATURE, PLUGIN_PATH,
-  REGION_FEATURE, SOLIUMBRA_FEATURE, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
+  REGION_FEATURE, REGION_ROTATION, REGION_ROTATION_FEATURE, SOLIUMBRA_FEATURE, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
 
 export { BODY_LIMIT, bypassReason, compareVersions, GENERATE_PATH, MIN_SERVER_VERSION, MODES, NATURAL_STOP_USAGE_FEATURE, PLUGIN_FEATURES,
   PLUGIN_ID, PLUGIN_PATH, PLUGIN_VERSION, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
@@ -78,9 +78,20 @@ const usesTools = body => Boolean(body.tools?.length || body.tool_choice != null
   (Array.isArray(body.messages) && body.messages.some(message => message?.role === "tool" || message?.tool_calls?.length || message?.tool_call_id ||
     (Array.isArray(message?.content) && message.content.some(part => part?.type === "tool_calls" || part?.type === "tool_call_id")))));
 
+function hasRegionBoundInput(body) {
+  if (body.cachedContent || body.cached_content || body.extra_body?.google?.cached_content || body.continuationToken) return true;
+  let included = body.custom_include_body;
+  if (typeof included === "string" && included.trim()) {
+    try { included = JSON.parse(included); }
+    catch { return true; }
+  }
+  return Boolean(included?.cachedContent || included?.cached_content || included?.continuationToken);
+}
+
 // ST 1.19 exposes a settings event, but not a generation-URL override. Intercept
 // only its same-origin Vertex POST; preserve the original fetch for everything else.
 export function createFetchInterceptor(originalFetch, { origin, getMode, getUnicodeInput = () => false, getImageInput = () => "off", getLongDecode = () => false, getRegions = () => ({}), getTransportToolName = () => "", getMeowCompat = () => false, getTagStop = () => null, getWaitForStopUsage = () => false, getUserFloor = () => "", getRecentAiFloors = () => [], ensureBackend = async () => true, onStatus = () => {}, onEncodingChoice, startReport, direct, payGoInstalled = false, getRequestHeaders = () => ({ "Content-Type": "application/json" }) }) {
+  const rotationCursors = new Map();
   return async function vertexFetch(input, init) {
     let url;
     try { url = new URL(typeof input === "string" || input instanceof URL ? input : input.url, origin); }
@@ -93,7 +104,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const unicodeEnabled = recent || optimized || unicodeMode === true || unicodeMode === "all";
     const imageMode = getImageInput();
     const imageEnabled = imageMode !== "off";
-    if ((mode === "off" && !unicodeEnabled && !imageEnabled) || url.origin !== origin || ![GENERATE_PATH, PAYGO_GENERATE_PATH].includes(url.pathname) || method.toUpperCase() !== "POST") {
+    if (url.origin !== origin || ![GENERATE_PATH, PAYGO_GENERATE_PATH].includes(url.pathname) || method.toUpperCase() !== "POST") {
       return originalFetch(input, init);
     }
     let body;
@@ -102,13 +113,17 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
         : init?.body == null && input instanceof Request ? await input.clone().json() : null;
     } catch { return originalFetch(input, init); }
     if (!body || body.chat_completion_source !== "vertexai") return originalFetch(input, init);
+    const regions = getRegions(body.model);
+    const rotation = regions.regionRotationEnabled === true && body.vertexai_auth_mode === "full" &&
+      (body.vertexai_service_tier || "standard") === "standard" && !body.reverse_proxy && !hasRegionBoundInput(body);
+    if (mode === "off" && !unicodeEnabled && !imageEnabled && !rotation) return originalFetch(input, init);
     const trace = startReport?.(body, { mode, imageMode, unicodeMode, signal: init?.signal ?? input?.signal,
       choiceId: new Headers(init?.headers ?? input?.headers).get(choiceHeader) });
     try {
-      return await send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, trace });
+      return await send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, trace });
     } catch (error) { trace?.thrown(error, "request_failed"); throw error; }
   };
-  async function send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, trace }) {
+  async function send({ input, init, url, body, mode, imageMode, unicodeMode, optimized, recent, unicodeEnabled, imageEnabled, regions, rotation, trace }) {
     const signal = init?.signal ?? input?.signal;
     signal?.throwIfAborted();
     const supports = trace?.supportsBackend ?? ensureBackend;
@@ -160,7 +175,10 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const meowCompat = meowSelected && !builtinForMeow;
     const transportToolName = meowCompat ? SOLIUMBRA_TOOL : mode === "off" || builtinForMeow ? "" : getTransportToolName();
     const reportTransport = state => onStatus(builtinForMeow && state.mode && !state.bypass ? { ...state, builtinForMeow: true } : state);
-    let reason = bypassReason(body, imageEnabled && mode === "off" ? "buffered" : mode, ownPayGoProxy, transportToolName, meowCompat);
+    const supported = typeof body.model === "string" ? supportedVertexLocations(body.model) : undefined;
+    const pool = rotation && !payGo ? REGION_ROTATION.filter(location => !supported || supported.includes(location)) : [];
+    const rotate = pool.length > 0;
+    let reason = bypassReason(body, (imageEnabled || rotate) && mode === "off" ? "buffered" : mode, ownPayGoProxy, transportToolName, meowCompat);
     if (!reason && meowCompat && !soliumbraSchema(transportToolName, body.tools, true)) reason = "target-tool-schema";
     // Image conversion still needs its normal backend when only the text tool is skipped.
     const imageOnlyBypass = imageEnabled && reason?.startsWith("target-tool-") ? reason : null;
@@ -168,22 +186,30 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const regionFields = {};
     let needsRegionBackend = false;
     if (!reason && !payGo && body.vertexai_auth_mode === "full" && (body.vertexai_service_tier || "standard") === "standard") {
-      const regions = getRegions(body.model), fallback = regions.regionFallbackEnabled === true;
+      const fallback = rotate || regions.regionFallbackEnabled === true;
       // Some Tavern requests omit the region or replace the selected region with the model's default.
       const missingOrDefault = !body.vertexai_region || (body.vertexai_region === "global" && tavernDefaultsToGlobal(body.model));
       if (missingOrDefault && regions.preferred && (fallback || (!direct && isMultiRegion(regions.preferred)))) {
         regionFields.vertexai_region = regions.preferred;
       }
       if (fallback) regionFields.vertex_fallback_locations = regions.fallbackLocations;
+      if (rotate) {
+        const key = pool.join(",");
+        const cursor = rotationCursors.get(key) ?? 0;
+        regionFields.vertexai_region = pool[cursor];
+        regionFields.vertex_fallback_locations = [...pool.slice(cursor + 1), ...pool.slice(0, cursor)];
+        regionFields.vertex_region_rotation = true;
+        rotationCursors.set(key, (cursor + 1) % pool.length);
+      }
       const effective = regionFields.vertexai_region ?? body.vertexai_region;
       const multi = isMultiRegion(effective);
       needsRegionBackend = !direct && (fallback || multi);
       if (trace) {
         const region = value => !value ? "未指定" : validVertexLocation(value) ? value : "格式无效";
-        const locations = regions.fallbackLocations ?? [];
+        const locations = regionFields.vertex_fallback_locations ?? regions.fallbackLocations ?? [];
         trace.record.routing = { input: region(body.vertexai_region), preferred: region(regions.preferred), effective: region(effective),
           fallback, locations: Array.isArray(locations) ? locations.map(region).join(" → ") || "无" : "格式无效",
-          reason: [fallback && "已开启 429 区域切换", multi && ("多区域 " + effective)].filter(Boolean).join("、") || "无" };
+          reason: [rotate ? "已开启每次请求区域轮换" : fallback && "已开启 429 区域切换", multi && ("多区域 " + effective)].filter(Boolean).join("、") || "无" };
       }
     }
     if (!reason && !direct && !payGo && usesTools(body) && !await supports(TOOLS_FEATURE)) reason = "server-tools";
@@ -191,6 +217,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const waitForStopUsage = normalizeStopUsageWait(tagStop && getWaitForStopUsage());
     delete body.vertex_long_decode;
     delete body.vertex_fallback_locations;
+    delete body.vertex_region_rotation;
     delete body.vertex_transport_tool_name;
     delete body.vertex_meow_compat;
     delete body.vertex_wait_for_stop_usage;
@@ -200,7 +227,8 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     // own request here and restores the reply below.
     let prepared;
     if (direct && !reason) {
-      try { prepared = direct.prepare(regionFields.vertexai_region ? { ...body, vertexai_region: regionFields.vertexai_region } : body, mode, tagStop, transportToolName, meowCompat); }
+      const routedBody = regionFields.vertexai_region ? { ...body, vertexai_region: regionFields.vertexai_region } : body;
+      try { prepared = mode === "off" ? { body: routedBody } : direct.prepare(routedBody, mode, tagStop, transportToolName, meowCompat); }
       catch (error) { onStatus({ error: error.code || "invalid_request", message: error.message }); throw error; }
       prepared.waitForStopUsage = waitForStopUsage;
       reason = prepared.bypass ?? null;
@@ -243,7 +271,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
       const reply = await fetchGeneration(input, init);
       return trace ? reportResponse(reply, onStatus, trace) : reply;
     }
-    if (!reason && needsRegionBackend) await requireBackend(REGION_FEATURE, "region_routing_not_supported");
+    if (!reason && needsRegionBackend) await requireBackend(rotate ? REGION_ROTATION_FEATURE : REGION_FEATURE, "region_routing_not_supported");
     const transportFeature = meowCompat ? MEOW_FEATURE : soliumbraSchema(transportToolName, body.tools) ? SOLIUMBRA_FEATURE : TRANSPORT_NAME_FEATURE;
     if (!reason && !direct && transportToolName) await requireBackend(transportFeature, meowCompat ? "meow_compat_not_supported" : "transport_tool_name_not_supported");
     // Old plugins ignore image settings and Continue semantics. Check only
@@ -273,12 +301,12 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     let response, attempts;
     try {
       if (direct && !reason && regionFields.vertex_fallback_locations) {
-        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal));
+        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal, rotate));
       } else response = await sendPayload(payload);
     } catch (error) { if (!signal?.aborted) onStatus({ error: error.code || "network", message: error.message }); throw error; }
     if (direct && !reason) {
       if (trace) Object.assign(trace.record, { hostStatus: response.status, hostHeadersMs: trace.elapsed() });
-      response = await direct.restore(response, prepared, signal);
+      if (mode !== "off") response = await direct.restore(response, prepared, signal);
       if (attempts) {
         const headers = new Headers(response.headers);
         headers.set("x-vertex-region-attempts", attempts);
@@ -288,10 +316,10 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const applied = Number(response.headers.get("x-gemini-output-tokens-applied"));
     const outputLimit = !reason && applied > 0 ? { requested: Number(response.headers.get("x-gemini-output-tokens-requested")), applied,
       longDecode: response.headers.get("x-gemini-long-decode") === "true" } : null;
-    const regions = !reason && response.headers.get("x-vertex-region-attempts");
-    if (response.ok && !reason && (regions || imageEnabled || body.type === "continue" || outputLimit)) {
+    const regionAttempts = !reason && response.headers.get("x-vertex-region-attempts");
+    if (response.ok && !reason && (regionAttempts || imageEnabled || body.type === "continue" || outputLimit)) {
       // The plugin reports whether any text was converted; "no-text" was sent as plain text.
-      reportTransport({ mode, ...(regions ? { regions } : {}),
+      reportTransport({ mode, ...(regionAttempts ? { regions: regionAttempts } : {}),
         ...(imageOnlyBypass ? { bypass: imageOnlyBypass } : {}),
         ...(unicode ? { unicode } : {}),
         ...(outputLimit ? { outputLimit } : {}),

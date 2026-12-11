@@ -46,6 +46,31 @@ const send = (wrapped, patch = {}, init = {}) => wrapped(GENERATE_PATH, { method
 const fallback = { getRegions: () => ({ preferred: "us", regionFallbackEnabled: true, fallbackLocations: ["us", "europe-west2", "eu", "global"] }) };
 const limited = hostText("[API Error]\nGoogle Vertex AI endpoint failed with status 429: RESOURCE_EXHAUSTED");
 
+test("TT rotates the first region for normal requests and retries an initial SSE 429", async () => {
+  const calls = [];
+  const original = async (_input, init) => {
+    const sent = JSON.parse(init.body);
+    calls.push(sent);
+    return calls.length === 1 ? new Response(limited + done)
+      : new Response(google({ content: { parts: [{ text: "normal reply" }] }, finishReason: "STOP" }) + done);
+  };
+  const wrapped = intercept(original, "off", { getRegions: () => ({ regionRotationEnabled: true }) });
+  for (const attempt of ["us=429,eu=200", "eu=200", "global=200", "us=200"]) {
+    const reply = await send(wrapped, { vertexai_auth_mode: "full" });
+    assert.equal(reply.headers.get("x-vertex-region-attempts"), attempt);
+    assert.equal(contents(await reply.text()), "normal reply");
+  }
+  assert.deepEqual(calls.map(sent => sent.vertexai_region), ["us", "eu", "eu", "global", "us"]);
+  assert.deepEqual(calls[1], { ...calls[0], vertexai_region: "eu" });
+  assert.equal(calls[0].custom_include_body, "");
+  const cached = await send(wrapped, { vertexai_auth_mode: "full", vertexai_region: "global", custom_include_body: JSON.stringify({
+    cachedContent: "projects/example/locations/global/cachedContents/fixture",
+  }) });
+  assert.equal(cached.headers.get("x-vertex-region-attempts"), null);
+  assert.equal(calls.at(-1).vertexai_region, "global");
+  await cached.text();
+});
+
 test("TT uses global for Carbon without a selected region before trying the configured fallback", async () => {
   const locations = [];
   const { response, attempts } = await sendTauriRegions({ model: "gemini-4-carbon" }, ["eu"], payload => {
@@ -105,7 +130,7 @@ test("cancelling TT during Retry-After prevents another generation", async () =>
     setTimeout(() => controller.abort(), 20);
     return new Response("busy", { status: 429, headers: { "retry-after": "60" } });
   });
-  await assert.rejects(send(intercept(original, "buffered", { getRegions: () => ({ regionFallbackEnabled: true, fallbackLocations: ["us"] }) }),
+  await assert.rejects(send(intercept(original, "buffered", { getRegions: () => ({ regionRotationEnabled: true }) }),
     { vertexai_auth_mode: "full" }, { signal: controller.signal }), { name: "AbortError" });
   assert.equal(original.calls.length, 1);
 });

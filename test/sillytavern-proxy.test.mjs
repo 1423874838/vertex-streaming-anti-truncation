@@ -13,6 +13,7 @@ import { init } from "../integrations/sillytavern/server-entry.mjs";
 import { formatDiagnostic } from "../integrations/sillytavern/diagnostics-ui.js";
 import { vertexAccessToken } from "../src/vertex-auth.mjs";
 import { sseData } from "../src/wire.mjs";
+import { createFetchInterceptor, GENERATE_PATH } from "../integrations/sillytavern/shared.js";
 
 const localFetch = globalThis.fetch;
 const decoder = new TextDecoder();
@@ -35,6 +36,55 @@ async function read(reader, until = () => false, text = "") {
   for (let chunk; !until(text) && !(chunk = await reader.read()).done;) text += decoder.decode(chunk.value, { stream: true });
   return text;
 }
+
+test("Tavern rotates normal generation and resubmits a rate-limited request before returning text", async t => {
+  const calls = [];
+  const post = await tavern(t, createGenerateHandler(adapters(serviceAccount()), { fetchImpl: async (url, init) => {
+    if (url.endsWith("/token")) return Response.json({ access_token: "synthetic", expires_in: 3600 });
+    calls.push({ url, body: init.body });
+    if (calls.length === 1) return new Response(null, { status: 429 });
+    return Response.json({ candidates: [{ content: { role: "model", parts: [{ text: "normal reply" }] }, finishReason: "STOP" }] });
+  } }));
+  const fetchVertex = createFetchInterceptor((_url, init) => post(JSON.parse(init.body)), {
+    origin: "http://localhost", getMode: () => "off", getRegions: () => ({ regionRotationEnabled: true }),
+    ensureBackend: async feature => feature === "vertex-region-rotation",
+  });
+  const send = model => fetchVertex(GENERATE_PATH, {
+    method: "POST", body: JSON.stringify({ ...body, model, stream: false }),
+  });
+  for (const attempt of ["us=429,eu=200", "eu=200", "global=200", "us=200"]) {
+    const reply = await send("gemini-4-carbon");
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("x-vertex-region-attempts"), attempt);
+    assert.equal((await reply.json()).responseContent.parts[0].text, "normal reply");
+  }
+  assert.deepEqual(calls.map(({ url }) => new URL(url).hostname), [
+    "aiplatform.us.rep.googleapis.com", "aiplatform.eu.rep.googleapis.com", "aiplatform.eu.rep.googleapis.com",
+    "aiplatform.googleapis.com", "aiplatform.us.rep.googleapis.com",
+  ]);
+  assert.equal(calls[0].body, calls[1].body);
+  assert.equal(JSON.parse(calls[0].body).tools, undefined);
+  const onlyGlobal = await send("gemini-3-flash-preview");
+  assert.equal(onlyGlobal.headers.get("x-vertex-region-attempts"), "global=200");
+  await onlyGlobal.text();
+});
+
+test("Tavern returns the final 429 after two retries even when only global is supported", async t => {
+  let calls = 0;
+  const post = await tavern(t, createGenerateHandler(adapters(serviceAccount()), { fetchImpl: async url => {
+    if (url.endsWith("/token")) return Response.json({ access_token: "synthetic", expires_in: 3600 });
+    assert.equal(new URL(url).hostname, "aiplatform.googleapis.com");
+    return Response.json({ error: { code: 429, message: "capacity on attempt " + ++calls } }, {
+      status: 429, headers: { "retry-after": calls === 3 ? "5" : "0" },
+    });
+  } }));
+  const reply = await post({ vertex_region_rotation: true, vertex_fallback_locations: [] });
+  assert.equal(reply.status, 429);
+  assert.equal(reply.headers.get("retry-after"), "5");
+  assert.equal(reply.headers.get("x-vertex-region-attempts"), "global=429,global=429,global=429");
+  assert.match((await reply.json()).error.message, /capacity on attempt 3/);
+  assert.equal(calls, 3);
+});
 
 test("direct plugin retries only the selected model's regional candidates and preserves the final rejection", async t => {
   const calls = [], secret = serviceAccount();
@@ -71,9 +121,10 @@ test("a buffered 429 can be cancelled before the fallback region streams its rep
     return { status: 200, headers: { "content-type": "text/event-stream" }, body: new PassThrough().end(frames) };
   });
   const post = await tavern(t, createGenerateHandler(adapters(serviceAccount()), { fetchImpl }));
-  const reply = await post({ model: "gemini-4-neon", vertexai_region: "eu", vertex_fallback_locations: ["us"] });
+  const reply = await post({ model: "gemini-4-neon", vertexai_region: "eu",
+    vertex_region_rotation: true, vertex_fallback_locations: ["global", "us"] });
   assert.equal(reply.status, 200);
-  assert.equal(reply.headers.get("x-vertex-region-attempts"), "eu=429,us=200");
+  assert.equal(reply.headers.get("x-vertex-region-attempts"), "eu=429,global=200");
   assert.equal(contents(await reply.text()), "备用区域回复");
   assert.ok(limited.destroyed);
 });

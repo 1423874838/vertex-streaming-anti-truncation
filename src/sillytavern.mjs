@@ -27,11 +27,17 @@ export function prepareSillyTavernRequest(request, adapters) {
   if (inputBytes > BODY_LIMIT) throw Object.assign(requestError("request_too_large"), { status: 413 });
   const mode = body.vertex_anti_truncation;
   const imageEnabled = ["current-turn", "all"].includes(body.vertex_image_input);
+  const rotating = body.vertex_region_rotation === true;
+  if (body.vertex_region_rotation != null && (!rotating || body.vertexai_auth_mode !== "full" ||
+    (body.vertexai_service_tier || "standard") !== "standard" || !Array.isArray(body.vertex_fallback_locations))) {
+    throw requestError("invalid_region_rotation");
+  }
   if (body.vertex_image_input != null && !["off", "current-turn", "all"].includes(body.vertex_image_input)) throw requestError("invalid_image_input_mode");
-  if (!["buffered", "streaming"].includes(mode) && !(mode === "off" && imageEnabled)) throw requestError("invalid_transport_mode");
+  const plain = mode === "off" && (imageEnabled || rotating);
+  if (!["buffered", "streaming"].includes(mode) && !plain) throw requestError("invalid_transport_mode");
   const meowCompat = mode !== "off" && body.vertex_meow_compat === true;
   const transportToolName = meowCompat ? SOLIUMBRA_TOOL : body.vertex_transport_tool_name;
-  const bypass = bypassReason(body, mode === "off" && imageEnabled ? "buffered" : mode, false,
+  const bypass = bypassReason(body, plain ? "buffered" : mode, false,
     mode === "off" ? "" : transportToolName, meowCompat);
   if (bypass && !bypass.startsWith("target-tool-")) throw requestError("unsupported_request_" + bypass.replaceAll("-", "_"));
   let messages = structuredClone(body.messages);
@@ -85,7 +91,7 @@ export function prepareSillyTavernRequest(request, adapters) {
     if (Number.isInteger(budget)) config.thinkingConfig.thinkingBudget = budget;
     else if (typeof budget === "string" && budget) config.thinkingConfig.thinkingLevel = budget;
   }
-  const upstreamStream = mode === "streaming" && body.stream === true;
+  const upstreamStream = (mode === "streaming" || (plain && rotating)) && body.stream === true;
   const outputLimit = gemini4OutputLimit(config.maxOutputTokens, body.model, { stream: upstreamStream, longDecode: body.vertex_long_decode === true });
   if (outputLimit) config.maxOutputTokens = outputLimit.applied;
   if (upstreamStream && native.toolConfig) native.toolConfig.functionCallingConfig.streamFunctionCallArguments = true;
