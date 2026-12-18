@@ -11,7 +11,7 @@ import { supportedVertexLocations } from "../../src/vertex-locations.mjs";
 import { createDiagnostics } from "./diagnostics-ui.js";
 import { observeDelivery } from "./diagnostic-stream.js";
 import { backendFinding, probeBackend } from "./backend-status.js";
-import { REGION_ROTATION } from "./contract.js";
+import { REGION_ROTATION, TAURI_ROTATION } from "./contract.js";
 
 // TauriTavern has no Node server to host the plugin, so the extension shapes the
 // request and restores the reply itself. Rendering text as images needs the server.
@@ -27,7 +27,7 @@ const direct = tauri && {
       if (!button || document.body.dataset.generating === "true") return false;
       button.click();
     },
-    onError: error => console.warn("Vertex 429 regeneration failed", error),
+    onError: error => console.warn("Vertex regeneration failed", error),
   }),
 };
 const chatFloorBridge = globalThis[Symbol.for("vertex.chatFloorInput.v1")];
@@ -334,7 +334,7 @@ function mount() {
     const rotationToggle = document.createElement("input");
     rotationToggle.type = "checkbox";
     rotationToggle.checked = saved.regionRotationEnabled !== false;
-    rotationLabel.append(rotationToggle, " 每次生成轮换 Vertex AI 地区（" + REGION_ROTATION.join(" → ") + "）");
+    rotationLabel.append(rotationToggle, " 每次生成轮换 Vertex AI 地区（" + (tauri ? TAURI_ROTATION : REGION_ROTATION).join(" → ") + "）");
     const manualRegions = document.createElement("div");
     regionPanel.append(rotationLabel, manualRegions);
     const editor = createRegionEditor(manualRegions, { limit: 2, buttonClass: "menu_button",
@@ -346,7 +346,7 @@ function mount() {
       const region = field("vertexai_region")?.value.trim() || "us-central1";
       const eligible = field("vertexai_auth_mode")?.value === "full" && (field("vertexai_service_tier")?.value || "standard") === "standard";
       rotationToggle.disabled = !eligible;
-      rotationLabel.title = eligible ? "遇到 HTTP 429 时自动循环重试。" : "地区轮换适用于完整服务账号和 Standard。";
+      rotationLabel.title = eligible ? (tauri ? "遇到 HTTP 429 或指定的付费账号地区错误时自动循环换区重试。" : "遇到 HTTP 429 时自动循环重试。") : "地区轮换适用于完整服务账号和 Standard。";
       manualRegions.hidden = eligible && rotationToggle.checked;
       const reason = !eligible ? "跨区域重试适用于完整服务账号和 Standard。"
         : direct && select.value === "off" ? "请先启用抗截断传输。"

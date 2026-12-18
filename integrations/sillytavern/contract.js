@@ -20,6 +20,7 @@ export const MEOW_FEATURE = "meow-compat";
 export const SOLIUMBRA_FEATURE = "soliumbra-stream";
 export const REGION_FEATURE = "vertex-region-routing";
 export const REGION_ROTATION_FEATURE = "vertex-region-rotation";
+export const TAURI_ROTATION = ["global", "us", "eu"];
 export const REGION_ROTATION = ["us", "eu", "global"];
 export const REGION_HISTORY_LIMIT = 16;
 export const PLUGIN_FEATURES = [TOOLS_FEATURE, TUCAO_FEATURE, TAG_STOP_FEATURE, EXEMPT_TAG_FEATURE, NATURAL_STOP_USAGE_FEATURE, "image-input-convert", "tag-stop-usage", TRANSPORT_NAME_FEATURE, SOLIUMBRA_FEATURE, MEOW_FEATURE, REGION_FEATURE, REGION_ROTATION_FEATURE, "request-diagnostics"];

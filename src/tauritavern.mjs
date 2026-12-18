@@ -65,15 +65,20 @@ function tauriErrorText(parsed) {
       !only(candidate.content, "parts") || candidate.content.parts?.length !== 1) return;
   const part = candidate.content.parts[0];
   if (!only(part, "text") || typeof part.text !== "string" || !part.text.startsWith("[")) return;
-  if (!part.text.startsWith("[API Error]")) {
+  if (!/^\[API\s*(?:Error|错误|錯誤)\]/i.test(part.text)) {
     const label = globalThis.SillyTavern?.i18n?.translate?.("API Error", "API Error");
     if (!label || !part.text.startsWith(`[${label}]`)) return;
   }
   return part.text;
 }
 
+const billingError = "Access requires an eligible paid billing account in a supported region, subject to our terms and policies.";
+const isBillingError = text => typeof text === "string" &&
+  text.trim().replace(/^\[API\s*(?:Error|错误|錯誤)\]\s*/i, "").replace(/\s+/g, " ") === billingError;
+
 function tauriErrorStatus(text) {
   const diagnostic = text.slice(text.indexOf("]") + 1).trimStart();
+  if (isBillingError(diagnostic)) return "billing-region";
   if (/^(?:too many requests|rate limit exceeded)\s*:/i.test(diagnostic)) return 429;
   const match = /^(?:HTTP\s+|(?:Google )?Vertex AI endpoint failed with status\s+)([45]\d{2})\b/i.exec(diagnostic);
   return match ? Number(match[1]) : undefined;
@@ -85,16 +90,21 @@ function tauriErrorFrame(parsed, structuredReply) {
   if (!structuredReply) return { candidates: [{ ...parsed.candidates[0], finishReason: "STOP" }] };
   // A synthetic STOP would make the preset validate a tool call that never
   // arrived. Some TT diagnostics name the HTTP status; others only have text.
-  const status = tauriErrorStatus(text);
+  const result = tauriErrorStatus(text);
+  const status = result === "billing-region" ? 403 : result;
   throw Object.assign(protocolError("upstream_stream_error"), { status, upstreamBody: { error: { code: status, message: text } } });
 }
 
 function tauriCompletionStatus(value) {
   if (value?.error?.code === 429 || value?.error?.status === "RESOURCE_EXHAUSTED") return 429;
   const message = value?.choices?.[0]?.message?.content;
+  if (isBillingError(value?.error?.message ?? value?.error) || isBillingError(value) ||
+      isBillingError(message ?? value?.choices?.[0]?.delta?.content)) return "billing-region";
   if (typeof value?.id === "string" && value.id.startsWith("tauritavern-error-") && typeof message === "string") {
     return tauriErrorStatus(message);
   }
+  const parts = value?.candidates?.[0]?.content?.parts;
+  if (parts?.length === 1 && isBillingError(parts[0]?.text)) return "billing-region";
   const messageText = tauriErrorText(value);
   if (messageText) return tauriErrorStatus(messageText);
 }
@@ -102,13 +112,21 @@ function tauriCompletionStatus(value) {
 // TT can return an upstream rejection inside a successful HTTP response.
 // Commit to a streaming reply when the first model event arrives.
 async function initialTauriStatus(response) {
-  if (response.status !== 200 || !response.body) return response.status;
+  if (!response.body || response.status === 429) return response.status;
+  if (response.status !== 200) {
+    const raw = await response.clone().text().catch(() => "");
+    let value;
+    try { value = JSON.parse(raw); } catch { value = raw; }
+    return tauriCompletionStatus(value) === "billing-region" ? "billing-region" : response.status;
+  }
   if (response.headers.get("content-type")?.includes("application/json")) {
     const value = await response.clone().json().catch(() => null);
     return tauriCompletionStatus(value) ?? response.status;
   }
   const reader = response.clone().body.getReader();
   let status;
+  let prefix = "";
+  const decoder = new TextDecoder();
   const parser = createSseParser(({ data }) => {
     if (!data) return;
     status = response.status;
@@ -121,8 +139,10 @@ async function initialTauriStatus(response) {
     while (status === undefined) {
       const { done, value } = await reader.read();
       if (done) { parser.finish(); break; }
+      if (prefix.length < 512) prefix += decoder.decode(value.subarray(0, 512), { stream: true });
       parser.push(value);
     }
+    if (status === undefined && isBillingError(prefix)) return "billing-region";
     return status ?? response.status;
   } finally {
     void reader.cancel().catch(() => {});
@@ -187,7 +207,9 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
       async inspect(response) {
         const status = await initialTauriStatus(response);
         signal?.throwIfAborted();
-        if (status !== 429) return { response, status };
+        const billing = status === "billing-region";
+        if (billing && !(attempt.regions?.length > 1)) return { response, status: response.status };
+        if (!billing && status !== 429) return { response, status };
         const wait = retryAfterMs(response.headers.get("retry-after"), 1000);
         // Native Regenerate deletes an existing non-user message at the tail.
         const lastMessage = attempt.chat.chat.at(-1);
@@ -198,24 +220,26 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
           pending = { ...attempt, signal, regionIndex, lastMessage, retryAt: Date.now() + wait };
           signal?.addEventListener("abort", clear, { once: true });
         }
-        if (response.status === 429 && !willRetry) return { response, status };
+        if (!willRetry && (billing || response.status === 429)) return { response, status: response.status };
         void response.body?.cancel().catch(() => {});
-        const message = willRetry ? "Vertex AI 返回 HTTP 429。本轮结束后将自动重新生成。" : "Vertex AI 返回 HTTP 429。";
+        const code = billing ? 403 : 429;
+        const detail = billing ? "Vertex AI 提示付费账号或地区不符合要求。" : "Vertex AI 返回 HTTP 429。";
+        const message = willRetry ? detail + "本轮结束后将自动重新生成。" : detail;
         const headers = new Headers({ "content-type": "application/json" });
         const retryAfter = response.headers.get("retry-after");
         if (retryAfter) headers.set("retry-after", retryAfter);
-        return { response: new Response(JSON.stringify({ error: { code: 429, message } }), { status, headers }), status };
+        return { response: new Response(JSON.stringify({ error: { code, message } }), { status: code, headers }), status: code };
       },
     };
   };
 }
 
-export async function sendTauriRegions(body, configured, send, signal) {
+export async function sendTauriRegions(body, configured, send, signal, rotate = false) {
   const fallbackLocations = [...new Set(configured.filter(validVertexLocation))].slice(0, 2);
   const location = body.vertexai_region || (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
   const included = includedBody(body.custom_include_body);
   const pinnedCache = Boolean(body.cachedContent || body.cached_content || included?.cachedContent || included?.cached_content);
-  const locations = requestLocations({ location, fallbackLocations: pinnedCache ? [] : fallbackLocations, regionFallbackEnabled: true }, body.model);
+  const locations = rotate && !pinnedCache ? [location, ...fallbackLocations] : requestLocations({ location, fallbackLocations: pinnedCache ? [] : fallbackLocations, regionFallbackEnabled: true }, body.model);
   const attempts = [];
   for (let index = 0; ; index = (index + 1) % locations.length) {
     const location = locations[index];
@@ -224,7 +248,7 @@ export async function sendTauriRegions(body, configured, send, signal) {
     const status = await initialTauriStatus(response);
     attempts.push(location + "=" + status);
     if (attempts.length > REGION_HISTORY_LIMIT) attempts.shift();
-    if (status !== 429) return { response, attempts: attempts.join(",") };
+    if (status !== 429 && !(status === "billing-region" && locations.length > 1)) return { response, attempts: attempts.join(",") };
     void response.body?.cancel().catch(() => {});
     const waitMs = retryAfterMs(response.headers.get("retry-after"), 1000);
     await new Promise((resolve, reject) => {

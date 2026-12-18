@@ -87,7 +87,7 @@ test("TT ends the failed turn, then uses native regeneration with a fresh prompt
   eventSource.emit("start", "normal");
   const first = await send(wrapped, { type: "normal", vertexai_auth_mode: "full" });
   assert.equal(first.status, 429);
-  assert.equal(first.headers.get("x-vertex-region-attempts"), "us=429");
+  assert.equal(first.headers.get("x-vertex-region-attempts"), "global=429");
   assert.equal((await first.json()).error.code, 429);
   t.mock.timers.tick(1000);
   assert.equal(triggers, 0);
@@ -98,11 +98,11 @@ test("TT ends the failed turn, then uses native regeneration with a fresh prompt
   eventSource.emit("end");
   t.mock.timers.tick(2000);
   assert.equal(triggers, 1);
-  assert.equal(retry.headers.get("x-vertex-region-attempts"), "eu=200");
+  assert.equal(retry.headers.get("x-vertex-region-attempts"), "us=200");
   assert.equal(contents(await retry.text()), "new reply");
   assert.deepEqual(original.calls.map(({ sent }) => [sent.type, sent.vertexai_region, sent.messages.find(message => message.role === "user").content]),
-    [["normal", "us", "你好"], ["regenerate", "eu", "rebuilt by TT"]]);
-  assert.deepEqual(menu.changes, ["us", "eu"]);
+    [["normal", "global", "你好"], ["regenerate", "us", "rebuilt by TT"]]);
+  assert.deepEqual(menu.changes, ["global", "us"]);
 });
 
 test("TT keeps regenerating through repeated 429s with transport off and stops on success", async t => {
@@ -142,7 +142,7 @@ test("TT keeps regenerating through repeated 429s with transport off and stops o
   t.mock.timers.tick(2000);
   assert.equal(triggers, 5);
   assert.equal(requests, 6);
-  assert.deepEqual(regions, ["us", "eu", "global", "us", "eu", "global"]);
+  assert.deepEqual(regions, ["global", "us", "eu", "global", "us", "eu"]);
 });
 
 test("TT does not regenerate an old or already-streaming chat turn", async t => {
@@ -196,22 +196,22 @@ test("TT rotates the first region for normal requests and retries an initial SSE
   };
   const wrapped = intercept(original, "off", { getRegions: () => ({ regionRotationEnabled: true }),
     direct: { ...direct, setRegion: menu.setRegion } });
-  for (const attempt of ["us=429,eu=200", "eu=200", "global=200", "us=200"]) {
+  for (const attempt of ["global=429,us=200", "us=200", "eu=200", "global=200"]) {
     const reply = await send(wrapped, { vertexai_auth_mode: "full" });
     assert.equal(reply.headers.get("x-vertex-region-attempts"), attempt);
     assert.equal(contents(await reply.text()), "normal reply");
   }
-  assert.deepEqual(calls.map(sent => sent.vertexai_region), ["us", "eu", "eu", "global", "us"]);
-  assert.deepEqual(visibleRegions, ["us", "eu", "eu", "global", "us"]);
-  assert.deepEqual(menu.changes, ["us", "eu", "global", "us"]);
-  assert.deepEqual(calls[1], { ...calls[0], vertexai_region: "eu" });
+  assert.deepEqual(calls.map(sent => sent.vertexai_region), ["global", "us", "us", "eu", "global"]);
+  assert.deepEqual(visibleRegions, ["global", "us", "us", "eu", "global"]);
+  assert.deepEqual(menu.changes, ["global", "us", "eu", "global"]);
+  assert.deepEqual(calls[1], { ...calls[0], vertexai_region: "us" });
   assert.equal(calls[0].custom_include_body, "");
   const cached = await send(wrapped, { vertexai_auth_mode: "full", vertexai_region: "global", custom_include_body: JSON.stringify({
     cachedContent: "projects/example/locations/global/cachedContents/fixture",
   }) });
   assert.equal(cached.headers.get("x-vertex-region-attempts"), null);
   assert.equal(calls.at(-1).vertexai_region, "global");
-  assert.equal(menu.input.value, "us");
+  assert.equal(menu.input.value, "global");
   await cached.text();
 });
 
@@ -643,3 +643,40 @@ test("TauriTavern streams and clips a custom single text field tool", async () =
   const included = JSON.parse(original.calls[0].sent.custom_include_body);
   assert.equal(included.toolConfig.functionCallingConfig.streamFunctionCallArguments, true);
 });
+
+for (const start of ["global", "us", "eu"]) {
+  test(`TT rotates from ${start} on Chinese billing errors, JSON and 429`, async t => {
+    const message = "Access requires an eligible paid billing account in a supported region, subject to our terms and policies.";
+    const menu = vertexRegionMenu();
+    menu.input.value = start;
+    const sent = [];
+    let next;
+    const { eventSource, regeneration } = nativeRegeneration(t, () => { next = run("regenerate"); });
+    const wrapped = intercept(async (_, init) => {
+      sent.push(JSON.parse(init.body).vertexai_region);
+      assert.equal(menu.input.value, sent.at(-1));
+      if (sent.length === 1) return new Response(hostText("[API 错误]\n" + message) + done);
+      if (sent.length === 2) return Response.json({ choices: [{ message: { content: "[API 错误]\n" + message } }] });
+      if (sent.length === 3) return new Response(null, { status: 429 });
+      if (sent.length === 5) return new Response("[API 错误]\n" + message);
+      if (sent.length === 4) return Response.json({ error: { message } }, { status: 403 });
+      return Response.json({ error: { message: "Other permission error" } }, { status: 403 });
+    }, "off", { direct: { ...direct, regeneration, setRegion: menu.setRegion },
+      getRegions: () => ({ regionRotationEnabled: true, preferred: menu.input.value }) });
+    function run(type) {
+      eventSource.emit("start", type);
+      return send(wrapped, { type, vertexai_auth_mode: "full" });
+    }
+    next = run("normal");
+    for (const code of [403, 403, 429, 403, 403, 403]) {
+      const response = await next;
+      assert.equal(response.status, code);
+      await response.text();
+      eventSource.emit("end");
+      t.mock.timers.tick(1000);
+    }
+    const cycle = ["global", "us", "eu", "global", "us", "eu", "global", "us"];
+    const offset = cycle.indexOf(start);
+    assert.deepEqual(sent, cycle.slice(offset, offset + 6));
+  });
+}

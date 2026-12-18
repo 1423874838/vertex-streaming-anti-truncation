@@ -8,7 +8,7 @@ import { isMultiRegion, supportedVertexLocations, validVertexLocation } from "..
 import { CLIENT_HEADER, clientHeader, DIAGNOSTIC_HEADER } from "./diagnostic-fields.js";
 import { observeDelivery } from "./diagnostic-stream.js";
 import { BODY_LIMIT, bypassReason, EXEMPT_TAG_FEATURE, GENERATE_PATH, MEOW_FEATURE, NATURAL_STOP_USAGE_FEATURE, PLUGIN_PATH,
-  REGION_FEATURE, REGION_ROTATION, REGION_ROTATION_FEATURE, SOLIUMBRA_FEATURE, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
+  REGION_FEATURE, TAURI_ROTATION, REGION_ROTATION, REGION_ROTATION_FEATURE, SOLIUMBRA_FEATURE, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
 
 export { BODY_LIMIT, bypassReason, compareVersions, GENERATE_PATH, MIN_SERVER_VERSION, MODES, NATURAL_STOP_USAGE_FEATURE, PLUGIN_FEATURES,
   PLUGIN_ID, PLUGIN_PATH, PLUGIN_VERSION, TAG_STOP_FEATURE, tavernDefaultsToGlobal, TOOLS_FEATURE, TRANSPORT_NAME_FEATURE } from "./contract.js";
@@ -177,7 +177,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const transportToolName = meowCompat ? SOLIUMBRA_TOOL : mode === "off" || builtinForMeow ? "" : getTransportToolName();
     const reportTransport = state => onStatus(builtinForMeow && state.mode && !state.bypass ? { ...state, builtinForMeow: true } : state);
     const supported = typeof body.model === "string" ? supportedVertexLocations(body.model) : undefined;
-    const pool = rotation && !payGo ? REGION_ROTATION.filter(location => !supported || supported.includes(location)) : [];
+    const pool = rotation && !payGo ? direct ? TAURI_ROTATION : REGION_ROTATION.filter(location => !supported || supported.includes(location)) : [];
     const rotate = pool.length > 0;
     let reason = bypassReason(body, (imageEnabled || rotate) && mode === "off" ? "buffered" : mode, ownPayGoProxy, transportToolName, meowCompat);
     if (!reason && meowCompat && !soliumbraSchema(transportToolName, body.tools, true)) reason = "target-tool-schema";
@@ -196,11 +196,19 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
       if (fallback) regionFields.vertex_fallback_locations = regions.fallbackLocations;
       if (rotate) {
         const key = pool.join(",");
-        const cursor = rotationCursors.get(key) ?? 0;
+        const preferred = regions.preferred || body.vertexai_region;
+        const previous = rotationCursors.get(key);
+        const start = direct && (!previous || (regions.preferred && preferred !== previous.last)) ? pool.indexOf(preferred) : -1;
+        let cursor = start >= 0 ? start : previous?.next ?? 0;
+        // Native retries keep their own order even if another request advanced the cursor.
+        if (regeneration) {
+          const order = [...pool.slice(cursor), ...pool.slice(0, cursor)];
+          cursor = pool.indexOf(regeneration.selectRegion(order));
+        }
         regionFields.vertexai_region = pool[cursor];
         regionFields.vertex_fallback_locations = [...pool.slice(cursor + 1), ...pool.slice(0, cursor)];
         regionFields.vertex_region_rotation = true;
-        rotationCursors.set(key, (cursor + 1) % pool.length);
+        rotationCursors.set(key, { last: pool[cursor], next: (cursor + 1) % pool.length });
       } else if (regeneration && Array.isArray(regionFields.vertex_fallback_locations) && !hasRegionBoundInput(body)) {
         const primary = regionFields.vertexai_region ?? body.vertexai_region ?? (tavernDefaultsToGlobal(body.model) ? "global" : "us-central1");
         const order = [primary, ...new Set(regions.fallbackLocations.filter(location => validVertexLocation(location) &&
@@ -310,7 +318,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     try {
       if (reason && !unicodeEnabled) response = await fetchGeneration(input, init);
       else if (direct && !reason && !regeneration && regionFields.vertex_fallback_locations) {
-        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal));
+        ({ response, attempts } = await direct.sendRegions(prepared.body, regionFields.vertex_fallback_locations, sendPayload, signal, rotate));
       } else response = await sendPayload(payload, !reason && direct ? regionFields.vertexai_region : undefined);
       if (regeneration) {
         const observed = await regeneration.inspect(response);
