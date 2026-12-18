@@ -179,7 +179,9 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
     const supported = typeof body.model === "string" ? supportedVertexLocations(body.model) : undefined;
     const pool = rotation && !payGo ? direct ? TAURI_ROTATION : REGION_ROTATION.filter(location => !supported || supported.includes(location)) : [];
     const rotate = pool.length > 0;
-    let reason = bypassReason(body, (imageEnabled || rotate) && mode === "off" ? "buffered" : mode, ownPayGoProxy, transportToolName, meowCompat);
+    // Native TT rotation does not use the anti-truncation tool schema.
+    const nativeRotation = direct && rotate && mode === "off";
+    let reason = nativeRotation ? null : bypassReason(body, (imageEnabled || rotate) && mode === "off" ? "buffered" : mode, ownPayGoProxy, transportToolName, meowCompat);
     if (!reason && meowCompat && !soliumbraSchema(transportToolName, body.tools, true)) reason = "target-tool-schema";
     // Image conversion still needs its normal backend when only the text tool is skipped.
     const imageOnlyBypass = imageEnabled && reason?.startsWith("target-tool-") ? reason : null;
@@ -278,7 +280,7 @@ export function createFetchInterceptor(originalFetch, { origin, getMode, getUnic
         ...(tagStop ? { vertex_tag_stop: tagStop } : {}), ...(waitForStopUsage ? { vertex_wait_for_stop_usage: waitForStopUsage } : {}), ...(getLongDecode() === true ? { vertex_long_decode: true } : {}) });
     // The plugin rejects bodies over its limit; keep ST's own route for plain
     // anti-truncation. Image input never falls back to plaintext.
-    if (payload && !imageEnabled && new TextEncoder().encode(payload).length > BODY_LIMIT) reason = "too-large";
+    if (payload && !nativeRotation && !imageEnabled && new TextEncoder().encode(payload).length > BODY_LIMIT) reason = "too-large";
     if (reason && trace) Object.assign(trace.record, { route: "native", bypass: reason });
     if (reason && !unicodeEnabled && !regeneration) {
       onStatus({ bypass: reason });

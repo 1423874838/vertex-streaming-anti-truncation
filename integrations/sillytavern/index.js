@@ -342,10 +342,10 @@ function mount() {
       const region = field("vertexai_region")?.value.trim() || "us-central1";
       const eligible = field("vertexai_auth_mode")?.value === "full" && (field("vertexai_service_tier")?.value || "standard") === "standard";
       rotationToggle.disabled = !eligible;
-      rotationLabel.title = eligible ? (tauri ? "遇到 HTTP 429 或指定的付费账号地区错误时自动循环换区重试。" : "遇到 HTTP 429 时自动循环重试。") : "地区轮换适用于完整服务账号和 Standard。";
+      rotationLabel.title = eligible ? (tauri ? "关闭抗截断后仍会在 HTTP 429 或指定的付费账号地区错误时自动换区重试。" : "遇到 HTTP 429 时自动循环重试。") : "地区轮换适用于完整服务账号和 Standard。";
       manualRegions.hidden = eligible && rotationToggle.checked;
       const reason = !eligible ? "跨区域重试适用于完整服务账号和 Standard。"
-        : direct && select.value === "off" ? "请先启用抗截断传输。"
+        : direct && select.value === "off" ? "关闭抗截断时，请勾选上方的地区轮换以自动换区重试。"
         : select.value === "off" && !["all", "current-turn"].includes(settings().imageInput) ? "启用抗截断传输或图片输入后，由插件直连 Vertex。" : "";
       editor.setContext(region, supportedVertexLocations(model), reason);
     };

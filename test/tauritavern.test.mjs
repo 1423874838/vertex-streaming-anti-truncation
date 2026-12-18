@@ -690,3 +690,46 @@ for (const start of ["global", "us", "eu"]) {
     assert.deepEqual(atClick, sent.slice(1));
   });
 }
+
+const billingOutput = "[API 错误]\nAccess requires an eligible paid billing account in a supported region, subject to our terms and policies.";
+
+test("TT off rotates structured requests on fragmented billing output before rendering", async t => {
+  const retries = [];
+  const { eventSource, regeneration } = nativeRegeneration(t, region => retries.push(region));
+  const delta = content => sseData({ choices: [{ delta: { content } }] });
+  const stream = sseData({ choices: [{ delta: { role: "assistant" } }] }) +
+    delta("[API 错误]") + delta("\nAccess requires") + delta(billingOutput.split("requires")[1]) + done;
+  const wrapped = intercept(async (_, init) => {
+    const request = JSON.parse(init.body);
+    assert.deepEqual(request.response_format, { type: "json_object" });
+    assert.equal(request.vertexai_region, "eu");
+    return new Response(stream);
+  }, "off", { direct: { ...direct, regeneration }, getRegions: () => ({ regionRotationEnabled: true }) });
+  eventSource.emit("start", "normal");
+  const response = await send(wrapped, { type: "normal", vertexai_auth_mode: "full", vertexai_region: "eu",
+    response_format: { type: "json_object" } });
+  assert.equal(response.status, 403);
+  await response.text();
+  eventSource.emit("end");
+  t.mock.timers.tick(1000);
+  assert.deepEqual(retries, ["global"]);
+});
+
+test("TT off checks only this turn's final billing output and respects edits and stop", async t => {
+  const retries = [];
+  const { eventSource, ctx, regeneration } = nativeRegeneration(t, region => retries.push(region));
+  const wrapped = intercept(async () => Response.json({ choices: [] }), "off",
+    { direct: { ...direct, regeneration }, getRegions: () => ({ regionRotationEnabled: true }) });
+  for (const action of ["quote", "edit", "stop", "match"]) {
+    eventSource.emit("start", "normal");
+    const response = await send(wrapped, { type: "normal", vertexai_auth_mode: "full" });
+    await response.text();
+    ctx.chat.push({ is_user: false, mes: action === "quote" ? "Example: " + billingOutput : billingOutput });
+    eventSource.emit("end");
+    if (action === "stop") eventSource.emit("stop");
+    if (action === "edit") ctx.chat.at(-1).mes = "valid reply";
+    t.mock.timers.tick(1000);
+    assert.deepEqual(retries, action === "match" ? ["us"] : []);
+    ctx.chat.pop();
+  }
+});

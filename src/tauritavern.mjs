@@ -139,13 +139,26 @@ async function initialTauriStatus(response) {
   const reader = response.clone().body.getReader();
   let status;
   let prefix = "";
+  let partial = "";
   const decoder = new TextDecoder();
   const parser = createSseParser(({ data }) => {
     if (!data) return;
-    status = response.status;
     let parsed;
-    try { parsed = JSON.parse(data); } catch { return false; }
-    status = tauriCompletionStatus(parsed) ?? status;
+    try { parsed = JSON.parse(data); } catch { parsed = data; }
+    status = tauriCompletionStatus(parsed);
+    if (status !== undefined) return false;
+    const delta = parsed?.choices?.[0]?.delta;
+    const parts = parsed?.candidates?.[0]?.content?.parts;
+    const chunk = delta?.content ?? parts?.map(part => part.text ?? "").join("") ??
+      (typeof parsed === "string" ? parsed : undefined);
+    if (chunk == null && (delta?.role || parsed?.choices?.length === 0 || parsed?.candidates?.length === 0)) return;
+    if (typeof chunk === "string" && chunk.length + partial.length <= 512 && !parts?.some(part => part.functionCall || part.thought)) {
+      partial += chunk;
+      if (isBillingError(partial)) { status = "billing-region"; return false; }
+      const normalized = partial.trimStart().replace(/\s+/g, " ");
+      if ([billingError, "[API 错误] " + billingError, "[API Error] " + billingError].some(full => full.startsWith(normalized))) return;
+    }
+    status = response.status;
     return false;
   });
   try {
@@ -191,7 +204,22 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
   });
   eventSource.on(eventTypes.CHAT_CHANGED, clear);
   eventSource.on(eventTypes.GENERATION_STOPPED, clear);
+  function queueRetry(attempt, signal, lastMessage, wait) {
+    const regionIndex = attempt.regions ? (attempt.regionIndex + 1) % attempt.regions.length : 0;
+    pending = { ...attempt, signal, regionIndex, lastMessage, retryAt: Date.now() + wait };
+    signal?.addEventListener("abort", clear, { once: true });
+  }
   eventSource.on(eventTypes.GENERATION_ENDED, () => {
+    // The host can assemble a localized error after the initial stream probe.
+    // Only replace the error immediately following this request's user turn.
+    if (active?.userTurn && !active.signal?.aborted && isSameChat(active.chat)) {
+      const messages = active.chat.chat;
+      const tail = messages.at(-1);
+      if (messages.at(-2) === active.userTurn && !tail?.is_user && !tail?.is_system && isBillingError(tail?.mes)) {
+        if (pending) pending.lastMessage = tail;
+        else queueRetry(active, active.signal, tail, 1000);
+      }
+    }
     active = undefined;
     const retry = pending;
     if (!retry || retry.timer !== undefined) return;
@@ -200,6 +228,8 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
       retry.signal?.removeEventListener("abort", clear);
       pending = undefined;
       if (retry.signal?.aborted || !isSameChat(retry.chat) || retry.chat.chat.at(-1) !== retry.lastMessage) return;
+      if (retry.lastMessage && !retry.lastMessage.is_user &&
+          (retry.chat.chat.at(-2) !== retry.userTurn || !isBillingError(retry.lastMessage.mes))) return;
       launching = retry;
       try {
         if (regenerate(retry.regions?.[retry.regionIndex]) === false) launching = undefined;
@@ -215,6 +245,15 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
     return {
       selectRegion(locations) {
         attempt.regions ??= locations;
+        if (attempt.regions.length > 1) {
+          const messages = attempt.chat.chat;
+          const tail = messages.at(-1);
+          const user = tail?.is_user ? tail : typeof tail?.mes === "string" && !tail.mes.trim() ? messages.at(-2) : null;
+          if (user?.is_user) {
+            attempt.userTurn = user;
+            attempt.signal = signal;
+          }
+        }
         return attempt.regions[attempt.regionIndex];
       },
       async inspect(response) {
@@ -228,11 +267,7 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
         const lastMessage = attempt.chat.chat.at(-1);
         const replaceExisting = lastMessage && !lastMessage.is_user;
         const willRetry = active === attempt && !pending && !replaceExisting && isSameChat(attempt.chat);
-        if (willRetry) {
-          const regionIndex = attempt.regions ? (attempt.regionIndex + 1) % attempt.regions.length : 0;
-          pending = { ...attempt, signal, regionIndex, lastMessage, retryAt: Date.now() + wait };
-          signal?.addEventListener("abort", clear, { once: true });
-        }
+        if (willRetry) queueRetry(attempt, signal, lastMessage, wait);
         if (!willRetry && (billing || response.status === 429)) return { response, status: response.status };
         void response.body?.cancel().catch(() => {});
         const code = billing ? 403 : 429;
