@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
-import { createTauriRegenerator, prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions, setTauriRegion } from "../src/tauritavern.mjs";
+import { regenerateTauriTurn, createTauriRegenerator, prepareTauriTavernRequest, restoreTauriTavernResponse, sendTauriRegions, setTauriRegion } from "../src/tauritavern.mjs";
 import { createFetchInterceptor, GENERATE_PATH } from "../integrations/sillytavern/shared.js";
 import { CONTINUATION_INSTRUCTION } from "../src/anti-truncation.mjs";
 import { sseData } from "../src/wire.mjs";
@@ -651,7 +651,16 @@ for (const start of ["global", "us", "eu"]) {
     menu.input.value = start;
     const sent = [];
     let next;
-    const { eventSource, regeneration } = nativeRegeneration(t, () => { next = run("regenerate"); });
+    const atClick = [];
+    let saved = start;
+    menu.input.addEventListener("input", () => { saved = menu.input.value; });
+    const button = { click() {
+      atClick.push(saved);
+      next = run("regenerate");
+    } };
+    const doc = { body: { dataset: {} }, getElementById: id =>
+      ({ vertexai_region: menu.input, option_regenerate: button })[id] };
+    const { eventSource, regeneration } = nativeRegeneration(t, region => regenerateTauriTurn(region, doc));
     const wrapped = intercept(async (_, init) => {
       sent.push(JSON.parse(init.body).vertexai_region);
       assert.equal(menu.input.value, sent.at(-1));
@@ -678,5 +687,6 @@ for (const start of ["global", "us", "eu"]) {
     const cycle = ["global", "us", "eu", "global", "us", "eu", "global", "us"];
     const offset = cycle.indexOf(start);
     assert.deepEqual(sent, cycle.slice(offset, offset + 6));
+    assert.deepEqual(atClick, sent.slice(1));
   });
 }

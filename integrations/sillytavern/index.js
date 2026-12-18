@@ -22,11 +22,7 @@ const direct = tauri && {
   setRegion: tauri.setTauriRegion,
   regeneration: tauri.createTauriRegenerator({
     getContext: () => SillyTavern.getContext(),
-    regenerate() {
-      const button = document.getElementById("option_regenerate");
-      if (!button || document.body.dataset.generating === "true") return false;
-      button.click();
-    },
+    regenerate: tauri.regenerateTauriTurn,
     onError: error => console.warn("Vertex regeneration failed", error),
   }),
 };

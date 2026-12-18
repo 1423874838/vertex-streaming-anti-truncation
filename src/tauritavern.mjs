@@ -24,6 +24,19 @@ export function setTauriRegion(location, input = globalThis.document?.getElement
   input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
+export function regenerateTauriTurn(region, doc = globalThis.document) {
+  const button = doc.getElementById("option_regenerate");
+  if (!button || doc.body.dataset.generating === "true") return false;
+  if (region) {
+    const field = doc.getElementById("vertexai_region");
+    if (!field) throw new Error("Vertex AI region field unavailable");
+    // The host reads its settings while rebuilding the prompt, before fetch.
+    setTauriRegion(region, field);
+    if (field.value !== region) throw new Error("Vertex AI region update failed");
+  }
+  button.click();
+}
+
 // TauriTavern sends the user's own Additional Parameters as YAML/JSON text. Only
 // an empty value or a JSON object can be merged here without a YAML parser.
 function includedBody(value) {
@@ -189,7 +202,7 @@ export function createTauriRegenerator({ getContext, regenerate, onError }) {
       if (retry.signal?.aborted || !isSameChat(retry.chat) || retry.chat.chat.at(-1) !== retry.lastMessage) return;
       launching = retry;
       try {
-        if (regenerate() === false) launching = undefined;
+        if (regenerate(retry.regions?.[retry.regionIndex]) === false) launching = undefined;
       } catch (error) {
         launching = undefined;
         onError?.(error);
